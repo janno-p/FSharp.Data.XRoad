@@ -9,6 +9,7 @@ open System.Xml.Linq
 open Xunit
 
 let private generateTypesFiltered filter serviceId =
+    Assert.SkipWhen(System.String.IsNullOrWhiteSpace Common.host, "Set Host in appsettings.user.json to run the X-Road integration tests.")
     let clientId = "SUBSYSTEM:ee-dev/GOV/70000310/kir-arendus" |> XRoadMemberIdentifier.Parse
     use stream = openWsdlStream Common.host clientId serviceId
     let document = XDocument.Load(stream)

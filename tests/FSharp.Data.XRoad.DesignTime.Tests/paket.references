@@ -7,5 +7,5 @@ NodaTime
 xunit.v3
 xunit.runner.visualstudio
 Optional
-System.Reflection.Emit.ILGeneration
-System.Reflection.Emit.Lightweight
+System.Reflection.Emit.ILGeneration framework: net472
+System.Reflection.Emit.Lightweight framework: net472

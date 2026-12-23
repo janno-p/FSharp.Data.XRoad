@@ -1,9 +1,9 @@
-version 9.0.2
+version 12.0.2
 
 source https://api.nuget.org/v3/index.json
 frameworks: netstandard2.0, netstandard2.1, net472
 
-nuget FSharp.Core 6.0.7 content: none
+nuget FSharp.Core 10.1.404 content: none
 nuget NodaTime
 nuget Optional
 nuget System.Reflection.Emit.ILGeneration
@@ -11,10 +11,10 @@ nuget System.Reflection.Emit.Lightweight
 
 group Tests
     source https://api.nuget.org/v3/index.json
-    frameworks: net472, net8.0
+    frameworks: net472, net11.0
     storage: none
 
-    nuget FSharp.Core 6.0.7 content: none
+    nuget FSharp.Core 10.1.404 content: none
     nuget FsUnit.Xunit
     nuget Microsoft.Extensions.Configuration.Json
     nuget Microsoft.NET.Test.Sdk
