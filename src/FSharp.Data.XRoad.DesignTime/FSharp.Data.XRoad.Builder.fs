@@ -188,11 +188,7 @@ module internal String =
 [<RequireQualifiedAccess>]
 module internal CustomAttribute =
     open System.Diagnostics
-    open System.Xml.Schema
     open System.Xml.Serialization
-
-    let private unqualifiedFormArgument (typ: Type) =
-        CustomAttributeNamedArgument(typ.GetProperty("Form"), CustomAttributeTypedArgument(typeof<XmlSchemaForm>, XmlSchemaForm.Unqualified))
 
     let optional () =
         let typ = typeof<Runtime.InteropServices.OptionalAttribute>
@@ -216,14 +212,6 @@ module internal CustomAttribute =
             member _.Constructor = typ.GetConstructor([||])
             member _.ConstructorArguments = upcast [||]
             member _.NamedArguments = upcast [||]
-        }
-
-    let xmlAttribute () =
-        let typ = typeof<XmlAttributeAttribute>
-        { new CustomAttributeData () with
-            member _.Constructor = typ.GetConstructor([||])
-            member _.ConstructorArguments = upcast [||]
-            member _.NamedArguments = upcast [| unqualifiedFormArgument typ |]
         }
 
     let debuggerBrowsable () =
@@ -274,6 +262,24 @@ module internal CustomAttribute =
 
                 if mergeContent then
                     yield CustomAttributeNamedArgument(typ.GetProperty("MergeContent"), CustomAttributeTypedArgument(typeof<bool>, true))
+
+                match typeHint with
+                | Some(TypeHint.None) | None -> ()
+                | Some(thv) ->
+                    yield CustomAttributeNamedArgument(typ.GetProperty("TypeHint"), CustomAttributeTypedArgument(typeof<TypeHint>, thv))
+            |]
+        }
+
+    let xrdAttribute name ``namespace`` typeHint =
+        let typ = typeof<XRoadAttributeAttribute>
+        { new CustomAttributeData () with
+            member _.Constructor = typ.GetConstructor([| typeof<string> |])
+            member _.ConstructorArguments = upcast [| CustomAttributeTypedArgument(typeof<string>, name |> Option.defaultValue "") |]
+            member _.NamedArguments = upcast [|
+                match ``namespace`` with
+                | Some(v) ->
+                    yield CustomAttributeNamedArgument(typ.GetProperty("Namespace"), CustomAttributeTypedArgument(typeof<string>, v))
+                | _ -> ()
 
                 match typeHint with
                 | Some(TypeHint.None) | None -> ()
@@ -835,7 +841,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
 
 let fixContentType useXop rtyp =
     match rtyp with
-    | ContentType(TypeHint.None) when useXop -> ContentType(TypeHint.Xop)
+    | ContentType(TypeHint.None | TypeHint.HexBinary) when useXop -> ContentType(TypeHint.Xop)
     | rtyp -> rtyp
 
 /// Create definition of property that accepts any element not defined in schema.
@@ -911,7 +917,7 @@ let private addTypeProperties (definitions, subTypes) (ownerTy: TypeGenerator) =
             elif definition.Type = AnyType then
                 return prop.AddCustomAttribute(CustomAttribute.xmlAnyElement())
             elif definition.IsAttribute then
-                return prop.AddCustomAttribute(CustomAttribute.xmlAttribute())
+                return prop.AddCustomAttribute(CustomAttribute.xrdAttribute elementName definition.QualifiedNamespace definition.Type.TypeHint)
             else
                 let! attrs = definition |> getAttributesForProperty None elementName
                 return attrs |> List.iter prop.AddCustomAttribute
@@ -1044,7 +1050,7 @@ and private buildElementProperty (context: TypeBuilderContext) (forceOptional: b
 /// Create single property definition for given attribute-s schema specification.
 and private buildAttributeProperty (context: TypeBuilderContext) (spec: AttributeDefinition) : Result<PropertyDefinition * TypeGenerator list, string list> =
     res {
-        let! name, _, typeDefinition = context.DereferenceAttributeTypeDefinition(spec)
+        let! name, ns, typeDefinition = context.DereferenceAttributeTypeDefinition(spec)
         // Resolve schema type for attribute:
         let schemaType =
             match typeDefinition with
@@ -1052,8 +1058,8 @@ and private buildAttributeProperty (context: TypeBuilderContext) (spec: Attribut
                 SimpleType simpleTypeSpec
             | SimpleTypeDefinition.TypeRef name ->
                 SchemaTypeRef name
-        let isOptional = match spec.Use with Required -> true | _ -> false
-        let! prop, types = buildPropertyDef schemaType 1u name None false isOptional context (context.AnnotationToText spec.Annotation) false
+        let isOptional = match spec.Use with Required -> false | _ -> true
+        let! prop, types = buildPropertyDef schemaType 1u name ns false isOptional context (context.AnnotationToText spec.Annotation) false
         return ({ prop with IsAttribute = true }, types)
     }
 

@@ -39,6 +39,7 @@ type TypeHint =
     | AnyType = 19
     | PositiveInteger = 20
     | NonNegativeInteger = 21
+    | HexBinary = 22
 
 
 /// Attribute which identifies serializable type.
@@ -98,6 +99,26 @@ type XRoadElementAttribute(id: int, name: string) =
     /// When true, no extra element is serialized for this property. Instead, property
     /// contents become direct child elements of property owner element.
     member val MergeContent = false with get, set
+
+    /// Provides additional serialization context to given property.
+    member val TypeHint = TypeHint.None with get, set
+
+
+/// Attribute which identifies property that is serialized as XML attribute of its owner element.
+/// Provides overrides for property serialization.
+[<AllowNullLiteral>]
+[<AttributeUsage(AttributeTargets.Property)>]
+type XRoadAttributeAttribute(name: string) =
+    inherit Attribute()
+
+    /// Initializes new attribute. Property name is used as XML attribute name in serialization.
+    new() = XRoadAttributeAttribute("")
+
+    /// Name of the XML attribute in serialization context. By default property name is used.
+    member val Name = name with get
+
+    /// Namespace of the XML attribute in serialization context. By default empty namespace is used.
+    member val Namespace = "" with get, set
 
     /// Provides additional serialization context to given property.
     member val TypeHint = TypeHint.None with get, set
