@@ -1,7 +1,7 @@
 RESTRICTION: || (== net472) (== netstandard2.0) (== netstandard2.1)
 NUGET
   remote: https://api.nuget.org/v3/index.json
-    FSharp.Core (10.1.404) - content: none
+    FSharp.Core (10.1.404) - content: none, redirects: force
     NodaTime (3.3.7)
       System.Runtime.CompilerServices.Unsafe (>= 6.1.2)
     Optional (4.0)
@@ -34,7 +34,7 @@ NUGET
       OpenTelemetry.Extensions.Hosting (>= 1.18)
       OpenTelemetry.PersistentStorage.FileSystem (>= 1.1.1)
     FSharp.Core (10.1.404) - content: none
-    FsUnit.Xunit (8.0)
+    FsUnit.xUnit (8.0)
       FSharp.Core (>= 6.0)
       NHamcrest (>= 4.0)
       xunit.v3.assert (>= 4.0.2)

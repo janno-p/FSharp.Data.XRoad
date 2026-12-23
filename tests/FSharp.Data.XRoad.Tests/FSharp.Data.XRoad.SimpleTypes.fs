@@ -77,6 +77,10 @@ let internal serialize' = serialize (SerializerContext())
 let internal deserialize = deserialize typeof<IServices>
 let deserialize' = deserialize (SerializerContext())
 
+// F# 11's optimizer hits FS0073 when these generated static fields are read inside test functions.
+let private audi = SimpleTypes.DefinedTypes.EuXRoadTest.Car.Audi
+let private volkswagen = SimpleTypes.DefinedTypes.EuXRoadTest.Car.Volkswagen
+
 [<Fact>]
 let ``Generates simple type without enumeration values`` () =
     let ageType = typeof<SimpleTypes.DefinedTypes.EuXRoadTest.Age>
@@ -123,7 +127,6 @@ let ``Generates simple type with enumeration values`` () =
     audiField |> should not' (be Null)
     audiField.IsInitOnly |> should be True
 
-    let audi = SimpleTypes.DefinedTypes.EuXRoadTest.Car.Audi
     audi.BaseValue |> shouldEqual "Audi"
 
     carType.GetCustomAttributes() |> shouldHaveLength 1
@@ -146,7 +149,7 @@ let ``can serialize null car`` () =
 
 [<Fact>]
 let ``can serialize car value`` () =
-    let xml = serialize' "Service2" [| HasCar(Car=SimpleTypes.DefinedTypes.EuXRoadTest.Car.Volkswagen) |> box |]
+    let xml = serialize' "Service2" [| HasCar(Car=volkswagen) |> box |]
     xml |> shouldEqual """<?xml version="1.0" encoding="utf-8"?><Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:tns="http://test.x-road.eu/" xmlns:test="testns"><tns:Service2><request><Car>Volkswagen</Car></request></tns:Service2></Body>"""
 
 [<Fact>]
