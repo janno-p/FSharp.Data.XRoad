@@ -977,7 +977,7 @@ let getChoiceInterface len =
     | _ -> None
 
 /// Collects property definitions from every content element of complexType.
-let rec private collectComplexTypeContentProperties choiceNameGen seqNameGen context (spec: ComplexTypeContentSpec) =
+let rec private collectComplexTypeContentProperties choiceNameGen context (spec: ComplexTypeContentSpec) =
     let addItem xs x = x::xs
     let combineItems xss xs = xs @ xss
     let foldCollector (folder : 't -> Result<'a * TypeGenerator list, string list>) sum (input : 't list) =
@@ -1005,23 +1005,27 @@ let rec private collectComplexTypeContentProperties choiceNameGen seqNameGen con
                 if spec.MinOccurs > 1u || spec.MaxOccurs <> 1u then
                     Error ["not implemented"]
                 else
-                    let collectSequenceProperties content =
+                    let rec collectSequenceProperties forceOptional content =
                         res {
                             match content with
                             | ParticleContent.Choice(cspec) ->
                                 let! x, ts = collectChoiceProperties choiceNameGen context cspec
                                 return ([x], ts)
                             | ParticleContent.Element(spec) ->
-                                let! x, ts = buildElementProperty context false spec
+                                let! x, ts = buildElementProperty context forceOptional spec
                                 return ([x], ts)
                             | ParticleContent.Sequence(sspec) ->
-                                return ((collectSequenceProperties seqNameGen context sspec), [])
+                                if sspec.MinOccurs > 1u || sspec.MaxOccurs <> 1u then
+                                    return! Error ["Not implemented: repeated sequence in sequence."]
+                                else
+                                    // Elements of nested sequence are direct child elements of the same parent element.
+                                    return! foldCollector (collectSequenceProperties (forceOptional || sspec.MinOccurs = 0u)) combineItems sspec.Content
                             | ParticleContent.Any ->
                                 return ([ buildAnyProperty() ], [])
                             | ParticleContent.Group _ ->
                                 return! Error ["Not implemented: group in complexType sequence."]
                         }
-                    foldCollector collectSequenceProperties combineItems spec.Content
+                    foldCollector (collectSequenceProperties false) combineItems spec.Content
             | Some(ComplexTypeParticle.Choice(cspec)) ->
                 res {
                     let! prop, types = collectChoiceProperties choiceNameGen context cspec
@@ -1129,10 +1133,6 @@ and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNill
                         IsNillable = isNillable }
                 return (propDef, [])
     }
-
-/// Create property definitions for sequence element specification.
-and private collectSequenceProperties _ _ _ : PropertyDefinition list =
-    []
 
 /// Create property definitions for choice element specification.
 and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDefinition * TypeGenerator list, string list> =
@@ -1288,7 +1288,6 @@ and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator
         res {
             // Generates unique type name for every choice element.
             let choiceNameGen = nameGenerator "Choice"
-            let seqNameGen = nameGenerator "Seq"
             // Parse schema definition and add all properties that are defined.
             match schemaType with
             | SimpleType (SimpleTypeSpec.Restriction (spec, annotation)) ->
@@ -1355,7 +1354,7 @@ and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator
                     }
                 match specContent with
                 | Some content ->
-                    let! definitions, subTypes = collectComplexTypeContentProperties choiceNameGen seqNameGen context content
+                    let! definitions, subTypes = collectComplexTypeContentProperties choiceNameGen context content
                     return! addTypeProperties (definitions, subTypes |> List.map _.Type) tgen
                 | None ->
                     return ()

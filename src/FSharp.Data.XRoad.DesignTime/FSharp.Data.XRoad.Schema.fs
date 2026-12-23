@@ -937,13 +937,17 @@ module Parser =
                     failwith "Included type schema should define same target namespace as the schema including it.")
 
     /// Parses all definitions in given schema node.
-    and private findSchemaNode (schemaUri: Uri) (schemaLookup: Dictionary<string * string, SchemaNode>) documentSchemas node =
+    and private findSchemaNode (schemaUri: Uri) schemaLookup documentSchemas node =
+        findSchemaNodeByKey (schemaUri.ToString()) schemaUri schemaLookup documentSchemas node
+
+    /// Parses all definitions in given schema node, which is identified by its namespace and given key.
+    and private findSchemaNodeByKey schemaKey (schemaUri: Uri) (schemaLookup: Dictionary<string * string, SchemaNode>) documentSchemas node =
         let schemaNode = SchemaNode.FromNode(node)
         // Use previously parsed schema if present.
-        match schemaLookup.TryGetValue((schemaNode.TargetNamespace.NamespaceName, schemaUri.ToString())) with
+        match schemaLookup.TryGetValue((schemaNode.TargetNamespace.NamespaceName, schemaKey)) with
         | false, _ ->
             let schema, includes, imports = node |> parseSchemaNode schemaNode
-            schemaLookup.Add((schemaNode.TargetNamespace.NamespaceName, schemaUri.ToString()), schema)
+            schemaLookup.Add((schemaNode.TargetNamespace.NamespaceName, schemaKey), schema)
             imports |> collectImportedSchemas (Some schemaUri) schemaLookup documentSchemas
             includes |> collectIncludedSchemas schema.TargetNamespace (Some schemaUri) schemaLookup documentSchemas
             schema
@@ -970,14 +974,16 @@ module Parser =
                 |> List.choose (fun (ns, schemaNode) -> ns |> Option.map (fun ns -> (ns, schemaNode)))
                 |> Map.ofList
             documentSchemas
-            |> List.iter
-                (fun (ns, node) ->
+            |> List.iteri
+                (fun i (ns, node) ->
                     match ns with
                     | None ->
                         let schemaNode = SchemaNode.FromNode(node)
                         let _, _, imports = parseSchemaNode schemaNode node
                         imports |> collectImportedSchemas (Some uri) schemaLookup documentSchemaLookup
-                    | Some _ -> findSchemaNode uri schemaLookup documentSchemaLookup node |> ignore)
+                    | Some _ ->
+                        // Document can have multiple schemas with same namespace, so location is not enough to identify them.
+                        findSchemaNodeByKey $"%O{uri}#%d{i}" uri schemaLookup documentSchemaLookup node |> ignore)
             schemaLookup
             |> Seq.fold (fun (mergedSchemas: Dictionary<string,SchemaNode>) kvp ->
                 match mergedSchemas.TryGetValue (fst kvp.Key) with

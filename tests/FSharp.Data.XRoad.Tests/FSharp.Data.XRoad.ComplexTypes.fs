@@ -67,6 +67,11 @@ type ComplexTypes = GenerateTypesFromString<"""
             <xs:complexType name="ComplexTypeWithElementName">
                 <xs:sequence />
             </xs:complexType>
+            <xs:complexType name="WithTypeFromOtherSchema">
+                <xs:sequence>
+                    <xs:element name="Prop" type="tns:TypeFromOtherSchema" />
+                </xs:sequence>
+            </xs:complexType>
             <xs:complexType name="TypeWithInvalidTypeReference">
                 <xs:sequence>
                     <xs:element name="Prop" type="tns:NonExistingType" />
@@ -79,6 +84,13 @@ type ComplexTypes = GenerateTypesFromString<"""
                     </xs:sequence>
                 </xs:complexType>
             </xs:element>
+        </xs:schema>
+        <xs:schema targetNamespace="http://test.x-road.eu/" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:complexType name="TypeFromOtherSchema">
+                <xs:sequence>
+                    <xs:element name="Value" type="xs:string" />
+                </xs:sequence>
+            </xs:complexType>
         </xs:schema>
     </wsdl:types>
     <wsdl:message name="ComplexTypeWithElementName">
@@ -215,3 +227,13 @@ let ``Can use optional property with complex value`` () =
     v.HasValue |> should be True
     withOptionalProperty.Property.HasValue |> should be True
     withOptionalProperty.Property.ValueOr(fun _ -> null) |> should be (sameAs (v.ValueOr(fun _ -> null)))
+
+[<Fact>]
+let ``Can use types from multiple schemas with same namespace`` () =
+    let definedTypes = typeof<ComplexTypes.DefinedTypes.EuXRoadTest>
+    let typeFromOtherSchema = definedTypes.GetNestedType("TypeFromOtherSchema")
+    typeFromOtherSchema |> should not' (be Null)
+    typeFromOtherSchema.GetProperty("Value").PropertyType |> should be (sameAs typeof<string>)
+    let withTypeFromOtherSchema = definedTypes.GetNestedType("WithTypeFromOtherSchema")
+    withTypeFromOtherSchema |> should not' (be Null)
+    withTypeFromOtherSchema.GetProperty("Prop").PropertyType |> should be (sameAs typeFromOtherSchema)
