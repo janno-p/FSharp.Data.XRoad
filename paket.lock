@@ -33,7 +33,7 @@ NUGET
       Azure.Core (>= 1.63)
       OpenTelemetry.Extensions.Hosting (>= 1.18)
       OpenTelemetry.PersistentStorage.FileSystem (>= 1.1.1)
-    FSharp.Core (10.1.404) - content: none
+    FSharp.Core (11.0.102) - content: none, redirects: force
     FsUnit.xUnit (8.0)
       FSharp.Core (>= 6.0)
       NHamcrest (>= 4.0)

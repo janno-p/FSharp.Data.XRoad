@@ -14,7 +14,7 @@ group Tests
     frameworks: net472, net11.0
     storage: none
 
-    nuget FSharp.Core 10.1.404 content: none
+    nuget FSharp.Core 11.0.102 content: none, redirects: force
     nuget FsUnit.Xunit
     nuget Microsoft.Extensions.Configuration.Json
     nuget Microsoft.NET.Test.Sdk
