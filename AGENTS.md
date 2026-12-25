@@ -16,3 +16,17 @@
 - `DesignTime.Tests` compiles the same runtime sources plus design-time code through `FSharp.Data.XRoad.Builder.fs`. Mirror shared file additions and compile order in all affected `.fsproj` files.
 - `ProvidedTypes.fsi` and `ProvidedTypes.fs` under `paket-files/` are checked-in SDK sources. Both design-time projects compile them.
 - Trace WSDL generation from `XRoadServiceProvider` through `Schema.ProducerDescription.Load` to `Builder.buildServiceTypeMembers`. `Builder` emits the X-Road attributes that `Emit.getMethodMap` reads to build serializers for `Protocol.XRoadUtil.MakeServiceCall`.
+
+## Agent skills
+
+### Issue tracker
+
+Track issues and specs in GitHub Issues with `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the five default triage roles as GitHub labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This single-context repo uses `GLOSSARY.md` and `docs/adr/` at the root. See `docs/agents/domain.md` before exploring the code.
