@@ -57,6 +57,16 @@ type TypeStatus =
     | Valid
     | Invalid
 
+/// XML names can recur at different positions in a sequence. CLR names must be unique.
+let private uniqueNameGenerator reservedName =
+    let names = HashSet<string>([reservedName])
+    fun name ->
+        let name = if name = reservedName then name + "_" else name
+        let rec reserve index =
+            let candidate = if index = 1 then name else $"%s{name}%d{index}"
+            if names.Add(candidate) then candidate else reserve (index + 1)
+        reserve 1
+
 type TypeGenerator (name, ns : XNamespace option, ?isSealed) =
     let typ =
         match isSealed with
@@ -66,8 +76,9 @@ type TypeGenerator (name, ns : XNamespace option, ?isSealed) =
             ProvidedTypeDefinition(name, Some typeof<obj>, isErased=false)
     let errors = ResizeArray<string>()
     let steps = ResizeArray<ModifyType.F>()
+    let memberName = uniqueNameGenerator name
     member _.HasErrors with get () = errors.Count > 0
-    member _.Name with get () = name
+    member _.ReserveMemberName(candidate) = memberName candidate
     member _.Type with get () : Type = upcast typ
     member _.Modify(step : ModifyType.F) =
         steps.Add(step)
@@ -724,16 +735,12 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
             |> List.map chooseSoapEncArrayType
             |> Result.combine
             |> Result.map (fun xs -> xs |> List.choose id |> List.tryHead)
-        let hasSingleElementOrSingleSequenceItems (choice : ParticleSpec) =
+        let hasSupportedAlternatives (choice : ParticleSpec) =
             choice.Content
-            |> List.fold (fun state ch ->
-                match state, ch with
-                | true, Element(e) when e.MaxOccurs < 2u ->
-                    true
-                | true, ParticleContent.Sequence(s) when s.MaxOccurs < 2u ->
-                    true
-                | _ ->
-                    false) true
+            |> List.forall (function
+                | Element e -> e.MaxOccurs < 2u
+                | ParticleContent.Sequence _ -> true // Validated when collecting the sequence.
+                | _ -> false)
         // Extracts information about array item type.
         let getArrayItemElement contentParticle : Result<ElementDefinition option, string list> =
             match contentParticle with
@@ -753,7 +760,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
                     Error ["Not implemented: array of anonymous choice types."]
                 elif choice.MaxOccurs < 1u then
                     Ok None
-                elif hasSingleElementOrSingleSequenceItems choice then
+                elif hasSupportedAlternatives choice then
                     Ok None
                 else
                     Error ["Not implemented: array of varying choice types."]
@@ -845,18 +852,26 @@ let private buildAnyProperty () =
 let nameGenerator name =
     let num = ref 0 in (fun () -> num.Value <- num.Value + 1; $"%s{name}%d{num.Value}")
 
+/// Anonymous types and choices share the declaring type's member names.
+type private MemberScope(context: TypeBuilderContext, choicePrefix, reserveName: string -> string) =
+    let nextChoice = nameGenerator choicePrefix
+    member _.Context = context
+    member _.NextChoiceName() = nextChoice()
+    member _.CreateAnonymousType(name, layout) =
+        let tgen = context.GenerateType(reserveName name)
+        tgen.Modify(ModifyType.addCustomAttribute (CustomAttribute.xrdAnonymousType layout))
+        tgen
+
 /// Add property to given type with backing field.
-/// For optional members, extra field is added to notify if property was assigned or not.
 let addProperty (name : string, ty: Type, isOptional) (owner: TypeGenerator) =
-    let name = name |> String.asValidIdentifierName
+    let name = name |> String.asValidIdentifierName |> owner.ReserveMemberName
     let ty = if isOptional then ProvidedTypeBuilder.MakeGenericType(typedefof<Optional.Option<_>>, [ty]) else ty
 
     let f = ProvidedField($"%s{name}__backing", ty)
     f.AddCustomAttribute(CustomAttribute.debuggerBrowsable())
     owner.Modify(ModifyType.addMember f)
 
-    let propName = if name = owner.Name then $"%s{name}_" else name
-    let p = ProvidedProperty(propName, ty, getterCode=(fun args -> Expr.FieldGet(Expr.Coerce(args[0], owner.Type), f)), setterCode=(fun args -> Expr.FieldSetUnchecked(Expr.Coerce(args[0], owner.Type), f, args[1])))
+    let p = ProvidedProperty(name, ty, getterCode=(fun args -> Expr.FieldGet(Expr.Coerce(args[0], owner.Type), f)), setterCode=(fun args -> Expr.FieldSetUnchecked(Expr.Coerce(args[0], owner.Type), f, args[1])))
     owner.Modify(ModifyType.addMember p)
 
     p
@@ -976,22 +991,43 @@ let getChoiceInterface len =
     | 8 -> Some(typedefof<IChoiceOf8<_,_,_,_,_,_,_,_>>)
     | _ -> None
 
+/// Nested sequences contribute siblings in document order. An omitted sequence omits all its children.
+let private flattenSequence parent sequence =
+    let rec collect parent optional (spec: ParticleSpec) tail =
+        if spec.MaxOccurs = 0u then
+            Ok tail
+        elif spec.MinOccurs > 1u || spec.MaxOccurs > 1u then
+            Error [$"Not implemented: repeated sequence in %s{parent}."]
+        else
+            let optional = optional || spec.MinOccurs = 0u
+            let collectItem item rest =
+                res {
+                    let! items = rest
+                    match item with
+                    | ParticleContent.Sequence nested ->
+                        return! collect "sequence" optional nested items
+                    | Element element when optional ->
+                        return Element { element with MinOccurs = 0u } :: items
+                    | ParticleContent.Choice choice when optional ->
+                        return ParticleContent.Choice { choice with MinOccurs = 0u } :: items
+                    | _ ->
+                        return item :: items
+                }
+            List.foldBack collectItem spec.Content (Ok tail)
+    collect parent false sequence []
+
+let private collectProperties build items =
+    List.foldBack (fun item rest ->
+        res {
+            let! properties, types = rest
+            let! property, subTypes = build item
+            return (property :: properties, subTypes @ types)
+        }) items (Ok ([], []))
+
 /// Collects property definitions from every content element of complexType.
-let rec private collectComplexTypeContentProperties choiceNameGen seqNameGen context (spec: ComplexTypeContentSpec) =
-    let addItem xs x = x::xs
-    let combineItems xss xs = xs @ xss
-    let foldCollector (folder : 't -> Result<'a * TypeGenerator list, string list>) sum (input : 't list) =
-        List.foldBack (fun n rs ->
-            res {
-                let! xs, ys = rs
-                let! x, y = folder n
-                return (sum xs x, y |> List.append ys)
-            }) input (Ok ([], []))
+let rec private collectComplexTypeContentProperties scope (spec: ComplexTypeContentSpec) =
     res {
-        // Attribute definitions
-        let! attributeProperties, attrTypes =
-            foldCollector (buildAttributeProperty context) addItem spec.Attributes
-        // Element definitions
+        let! attributeProperties, attrTypes = collectProperties (buildAttributeProperty scope) spec.Attributes
         let! elementProperties, elemTypes =
             match spec.Content with
             | Some(ComplexTypeParticle.All(spec)) ->
@@ -1000,31 +1036,12 @@ let rec private collectComplexTypeContentProperties choiceNameGen seqNameGen con
                 elif spec.MinOccurs > 1u then
                     Error [$"Invalid `minOccurs` value '%d{spec.MinOccurs}' specified."]
                 else
-                    foldCollector (buildElementProperty context (spec.MinOccurs = 0u)) addItem spec.Elements
-            | Some(ComplexTypeParticle.Sequence(spec)) ->
-                if spec.MinOccurs > 1u || spec.MaxOccurs <> 1u then
-                    Error ["not implemented"]
-                else
-                    let collectSequenceProperties content =
-                        res {
-                            match content with
-                            | ParticleContent.Choice(cspec) ->
-                                let! x, ts = collectChoiceProperties choiceNameGen context cspec
-                                return ([x], ts)
-                            | ParticleContent.Element(spec) ->
-                                let! x, ts = buildElementProperty context false spec
-                                return ([x], ts)
-                            | ParticleContent.Sequence(sspec) ->
-                                return ((collectSequenceProperties seqNameGen context sspec), [])
-                            | ParticleContent.Any ->
-                                return ([ buildAnyProperty() ], [])
-                            | ParticleContent.Group _ ->
-                                return! Error ["Not implemented: group in complexType sequence."]
-                        }
-                    foldCollector collectSequenceProperties combineItems spec.Content
+                    collectProperties (buildElementProperty scope (spec.MinOccurs = 0u)) spec.Elements
+            | Some(ComplexTypeParticle.Sequence sequence) ->
+                buildSequenceMembers "complexType" scope sequence
             | Some(ComplexTypeParticle.Choice(cspec)) ->
                 res {
-                    let! prop, types = collectChoiceProperties choiceNameGen context cspec
+                    let! prop, types = collectChoiceProperties scope cspec
                     return ([prop], types)
                 }
             | Some(ComplexTypeParticle.Group) ->
@@ -1034,17 +1051,26 @@ let rec private collectComplexTypeContentProperties choiceNameGen seqNameGen con
         return (attributeProperties @ elementProperties, attrTypes @ elemTypes)
     }
 
+and private buildSequenceMembers parent scope sequence =
+    let build = function
+        | ParticleContent.Choice choice -> collectChoiceProperties scope choice
+        | Element element -> buildElementProperty scope false element
+        | Any -> Ok (buildAnyProperty(), [])
+        | Group _ -> Error ["Not implemented: group in complexType sequence."]
+        | ParticleContent.Sequence _ -> failwith "Expected a flattened sequence."
+    flattenSequence parent sequence |> Result.bind (collectProperties build)
+
 /// Create single property definition for given element-s schema specification.
-and private buildElementProperty (context: TypeBuilderContext) (forceOptional: bool) (spec: ElementDefinition) : Result<PropertyDefinition * TypeGenerator list, string list> =
+and private buildElementProperty (scope: MemberScope) (forceOptional: bool) (spec: ElementDefinition) : Result<PropertyDefinition * TypeGenerator list, string list> =
     res {
-        let! name, ns, schemaType = context.DereferenceElementTypeDefinition(spec)
-        return! buildPropertyDef schemaType spec.MaxOccurs name ns spec.IsNillable (forceOptional || spec.MinOccurs = 0u) context (context.AnnotationToText spec.Annotation) spec.ExpectedContentTypes.IsSome
+        let! name, ns, schemaType = scope.Context.DereferenceElementTypeDefinition(spec)
+        return! buildPropertyDef schemaType spec.MaxOccurs name ns spec.IsNillable (forceOptional || spec.MinOccurs = 0u) scope (scope.Context.AnnotationToText spec.Annotation) spec.ExpectedContentTypes.IsSome
     }
 
 /// Create single property definition for given attribute-s schema specification.
-and private buildAttributeProperty (context: TypeBuilderContext) (spec: AttributeDefinition) : Result<PropertyDefinition * TypeGenerator list, string list> =
+and private buildAttributeProperty (scope: MemberScope) (spec: AttributeDefinition) : Result<PropertyDefinition * TypeGenerator list, string list> =
     res {
-        let! name, _, typeDefinition = context.DereferenceAttributeTypeDefinition(spec)
+        let! name, _, typeDefinition = scope.Context.DereferenceAttributeTypeDefinition(spec)
         // Resolve schema type for attribute:
         let schemaType =
             match typeDefinition with
@@ -1053,13 +1079,14 @@ and private buildAttributeProperty (context: TypeBuilderContext) (spec: Attribut
             | SimpleTypeDefinition.TypeRef name ->
                 SchemaTypeRef name
         let isOptional = match spec.Use with Required -> true | _ -> false
-        let! prop, types = buildPropertyDef schemaType 1u name None false isOptional context (context.AnnotationToText spec.Annotation) false
+        let! prop, types = buildPropertyDef schemaType 1u name None false isOptional scope (scope.Context.AnnotationToText spec.Annotation) false
         return ({ prop with IsAttribute = true }, types)
     }
 
 /// Build default property definition from provided schema information.
-and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNillable isOptional context doc useXop : Result<PropertyDefinition * TypeGenerator list, string list> =
+and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNillable isOptional (scope: MemberScope) doc useXop : Result<PropertyDefinition * TypeGenerator list, string list> =
     res {
+        let context = scope.Context
         let! arrayContent = context.ExtractArrayContent schemaType
 
         match schemaType, arrayContent with
@@ -1079,8 +1106,7 @@ and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNill
             | SimpleType _
             | ComplexType _ ->
                 let suffix = itemName |> String.asValidIdentifierName |> String.capitalize
-                let tgen = context.GenerateType((name |> String.asValidIdentifierName) + suffix)
-                tgen.Modify(ModifyType.addCustomAttribute (CustomAttribute.xrdAnonymousType LayoutKind.Sequence))
+                let tgen = scope.CreateAnonymousType(String.asValidIdentifierName name + suffix, LayoutKind.Sequence)
                 buildSchemaType context tgen def
                 let propDef =
                     { PropertyDefinition.Create(name, qualifiedNamespace, isOptional, doc) with
@@ -1091,8 +1117,7 @@ and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNill
                 return (propDef, [tgen])
         | SimpleType _, _
         | ComplexType _, _ ->
-            let tgen = context.GenerateType((name |> String.asValidIdentifierName) + "Type")
-            tgen.Modify(ModifyType.addCustomAttribute (CustomAttribute.xrdAnonymousType LayoutKind.Sequence))
+            let tgen = scope.CreateAnonymousType(String.asValidIdentifierName name + "Type", LayoutKind.Sequence)
             buildSchemaType context tgen schemaType
             let propDef =
                 if maxOccurs > 1u then
@@ -1130,18 +1155,14 @@ and private buildPropertyDef schemaType maxOccurs name qualifiedNamespace isNill
                 return (propDef, [])
     }
 
-/// Create property definitions for sequence element specification.
-and private collectSequenceProperties _ _ _ : PropertyDefinition list =
-    []
-
 /// Create property definitions for choice element specification.
-and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDefinition * TypeGenerator list, string list> =
+and private collectChoiceProperties (scope: MemberScope) spec : Result<PropertyDefinition * TypeGenerator list, string list> =
     res {
         let idField = ProvidedField("__id", typeof<int>)
         let valueField = ProvidedField("__value", typeof<obj>)
 
-        let choiceName = choiceNameGenerator()
-        let choiceTgen = context.GenerateType $"%s{choiceName}Type"
+        let choiceName = scope.NextChoiceName()
+        let choiceTgen = scope.CreateAnonymousType($"%s{choiceName}Type", LayoutKind.Choice)
 
         let ctor =
             ProvidedConstructor(
@@ -1155,15 +1176,13 @@ and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDe
                 )
             )
 
-        choiceTgen.Modify(CustomAttribute.xrdAnonymousType LayoutKind.Choice |> ModifyType.addCustomAttribute)
         choiceTgen.Modify(ModifyType.addMember idField)
         choiceTgen.Modify(ModifyType.addMember valueField)
         choiceTgen.Modify(ModifyType.addMember ctor)
 
         let createOptionType name (propList: PropertyDefinition list) =
             res {
-                let tgen = context.GenerateType $"%s{name}Type"
-                tgen.Modify(CustomAttribute.xrdAnonymousType LayoutKind.Sequence |> ModifyType.addCustomAttribute)
+                let tgen = scope.CreateAnonymousType($"%s{name}Type", LayoutKind.Sequence)
                 do! addTypeProperties (propList, []) tgen
                 tgen.Modify(ModifyType.addMember (ProvidedConstructor([], fun _ -> <@@ () @@>)))
                 return tgen
@@ -1198,7 +1217,9 @@ and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDe
 
         let choiceInterfaceTypeArguments = ResizeArray<Type * ProvidedMethod>()
         let optionNameGenerator = nameGenerator $"%s{choiceName}Option"
-        let choiceInterface = getChoiceInterface spec.Content.Length
+        let alternatives =
+            spec.Content |> List.filter (function ParticleContent.Sequence s -> s.MaxOccurs > 0u | _ -> true)
+        let choiceInterface = getChoiceInterface alternatives.Length
 
         let addChoiceMethod i (mi: MethodInfo) (t: Type) =
             choiceInterface |> Option.iter (fun iface ->
@@ -1211,14 +1232,14 @@ and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDe
             )
 
         let! addedTypes =
-            spec.Content
+            alternatives
             |> List.mapi (fun i choiceContent ->
                 res {
                     let methName (name: string) =
                         sprintf "TryGet%s%s" (if Char.IsLower(name[0]) then "_" else "") name
                     match choiceContent with
                     | Element(spec) ->
-                        let! prop, types = buildElementProperty context false spec
+                        let! prop, types = buildElementProperty scope false spec
                         let! attrs = prop |> getAttributesForProperty (Some(i + 1)) (Some(prop.Name))
                         attrs |> List.iter (ModifyType.addCustomAttribute >> choiceTgen.Modify)
                         let propType = prop.Type |> cliType
@@ -1228,7 +1249,7 @@ and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDe
                         addChoiceMethod (i + 1) tryMethod propType
                         return types
                     | ParticleContent.Sequence(spec) ->
-                        let! props, types = buildSequenceMembers context spec
+                        let! props, types = buildSequenceMembers "choice" scope spec
                         let optionName = optionNameGenerator()
                         choiceTgen.Modify(ModifyType.addCustomAttribute (CustomAttribute.xrdElement (Some(i + 1)) (Some(optionName)) None false true None))
                         let! optionType = createOptionType optionName props
@@ -1259,36 +1280,13 @@ and collectChoiceProperties choiceNameGenerator context spec : Result<PropertyDe
                     choiceTgen.Modify(ModifyType.defineMethodOverride mi declMi))
             | None -> ()
 
-        return ({ PropertyDefinition.Create(choiceName, None, false, None) with Type = ProvidedType(choiceTgen) }, choiceTgen::addedTypes)
+        return ({ PropertyDefinition.Create(choiceName, None, spec.MinOccurs = 0u, None) with Type = ProvidedType(choiceTgen) }, choiceTgen::addedTypes)
     }
-
-/// Extract property definitions for all the elements defined in sequence element.
-and private buildSequenceMembers context (spec: ParticleSpec) : Result<PropertyDefinition list * TypeGenerator list, string list> =
-    spec.Content
-    |> List.map (function
-        | Any ->
-            Error ["Not implemented: any in sequence."]
-        | ParticleContent.Choice _ ->
-            Error ["Not implemented: choice in sequence."]
-        | Element(espec) ->
-            res {
-                let! a, b = buildElementProperty context false espec
-                return ([a], b)
-            }
-        | Group _ ->
-            Error ["Not implemented: group in sequence."]
-        | ParticleContent.Sequence _ ->
-            Error ["Not implemented: sequence in sequence."])
-    |> Result.combine
-    |> Result.map (fun v -> v |> List.unzip |> (fun (xs, ys) -> (List.concat xs, List.concat ys)))
 
 and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator) (schemaType : SchemaTypeDefinition) =
     // Extract type declaration from runtime type definition.
     let result =
         res {
-            // Generates unique type name for every choice element.
-            let choiceNameGen = nameGenerator "Choice"
-            let seqNameGen = nameGenerator "Seq"
             // Parse schema definition and add all properties that are defined.
             match schemaType with
             | SimpleType (SimpleTypeSpec.Restriction (spec, annotation)) ->
@@ -1355,7 +1353,8 @@ and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator
                     }
                 match specContent with
                 | Some content ->
-                    let! definitions, subTypes = collectComplexTypeContentProperties choiceNameGen seqNameGen context content
+                    let scope = MemberScope(context, "Choice", tgen.ReserveMemberName)
+                    let! definitions, subTypes = collectComplexTypeContentProperties scope content
                     return! addTypeProperties (definitions, subTypes |> List.map _.Type) tgen
                 | None ->
                     return ()
@@ -1450,6 +1449,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
 
         let parameters = ResizeArray<ProvidedParameter>()
         parameters.Add(ProvidedParameter("header", typeof<XRoadHeader>))
+        let parameterName = uniqueNameGenerator "header"
 
         let customAttributes = ResizeArray<CustomAttributeData>()
         customAttributes.Add(CustomAttribute.xrdOperation operation.Name operation.Version)
@@ -1457,8 +1457,20 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
 
         let paramDoc = Dictionary<string, string>()
 
-        let addInputParameter name ns typeDef isOptional useXop =
+        let addParameter name (definition: PropertyDefinition) =
+            let ty = cliType definition.Type
+            let ty = if definition.IsOptional then ProvidedTypeBuilder.MakeGenericType(typedefof<Optional.Option<_>>, [ty]) else ty
+            let parameter = ProvidedParameter(name, ty)
+            let elementName = if name = definition.Name then None else Some definition.Name
+            parameter.AddCustomAttribute(CustomAttribute.xrdElement None elementName definition.QualifiedNamespace definition.IsNillable false definition.Type.TypeHint)
+            if definition.IsOptional then
+                parameter.AddCustomAttribute(CustomAttribute.optional())
+            definition.Documentation |> Option.iter (fun doc -> paramDoc.Add(name, doc))
+            parameters.Add(parameter)
+
+        let addInputParameter xmlName ns typeDef isOptional useXop =
             res {
+                let name = parameterName xmlName
                 let! runtimeType =
                     match typeDef with
                     | ComplexType _
@@ -1472,15 +1484,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                             let! rty = context.GetRuntimeType(SchemaType(typeName))
                             return fixContentType useXop rty
                         }
-                let ty = cliType runtimeType
-                let ty = if isOptional then ProvidedTypeBuilder.MakeGenericType(typedefof<Optional.Option<_>>, [ty]) else ty
-                let parameter = ProvidedParameter(name, ty)
-                parameter.AddCustomAttribute(CustomAttribute.xrdElement None None ns false false runtimeType.TypeHint)
-                do
-                    if isOptional then
-                        parameter.AddCustomAttribute(CustomAttribute.optional())
-                    parameters.Add(parameter)
-                return ()
+                return addParameter name { PropertyDefinition.Create(xmlName, ns, isOptional, None) with Type = runtimeType }
             }
 
         let addElementDefinitionToInputParameters (context : TypeBuilderContext) (elementDefinition : ElementDefinition) =
@@ -1493,7 +1497,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
 
         let addDocLiteralWrappedParameters (spec: GlobalElementDefinition) =
             res {
-                let choiceNameGen = nameGenerator $"%s{operation.Name}ChoiceArg"
+                let scope = MemberScope(context, $"%s{operation.Name}ChoiceArg", uniqueNameGenerator operation.Name)
                 let argNameGen = nameGenerator "choiceArg"
                 match spec.Type with
                 | SchemaTypeRef (BinaryType _ | SystemType _) ->
@@ -1509,7 +1513,8 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                             |> List.map (addElementDefinitionToInputParameters context)
                             |> Result.combine
                             |> Result.map (fun _ -> ())
-                    | Choice1Of2 { IsAbstract = false; Content = Particle({ Content = Some(ComplexTypeParticle.Sequence({ Content = content; MinOccurs = 1u; MaxOccurs = 1u })) }) } ->
+                    | Choice1Of2 { IsAbstract = false; Content = Particle({ Content = Some(ComplexTypeParticle.Sequence sequence) }) } ->
+                        let! content = flattenSequence "request wrapper" sequence
                         return!
                             content
                             |> List.map (fun value ->
@@ -1518,15 +1523,10 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                                     | Element(elementSpec) ->
                                         return! addElementDefinitionToInputParameters context elementSpec
                                     | ParticleContent.Choice(particleSpec) ->
-                                        let! def, addedTypes = collectChoiceProperties choiceNameGen context particleSpec
-                                        let argName = argNameGen()
-                                        let ty = cliType def.Type
-                                        let ty = if def.IsOptional then ProvidedTypeBuilder.MakeGenericType(typedefof<Optional.Option<_>>, [ty]) else ty
-                                        let parameter = ProvidedParameter(argName, ty)
-                                        def.Documentation |> Option.iter (fun doc -> paramDoc.Add(argName, doc))
-                                        parameter.AddCustomAttribute(CustomAttribute.xrdElement None None None def.IsNillable false def.Type.TypeHint)
-                                        parameters.Add(parameter)
-                                        additionalMembers.AddRange(addedTypes |> Seq.cast<_>)
+                                        let! def, addedTypes = collectChoiceProperties scope particleSpec
+                                        let argName = argNameGen() |> parameterName
+                                        addParameter argName { def with Name = argName }
+                                        addedTypes |> List.iter (fun tgen -> additionalMembers.Add(tgen.Type))
                                         return ()
                                     | _ ->
                                         return! Error [$"%A{value}"]

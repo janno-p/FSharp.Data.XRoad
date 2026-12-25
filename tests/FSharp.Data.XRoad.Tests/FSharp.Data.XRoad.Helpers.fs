@@ -12,6 +12,11 @@ open System.Xml
 
 [<AutoOpen>]
 module internal Helpers =
+    let assertPropertyType (typ: Type) name (expected: Type) =
+        let property = typ.GetProperty(name)
+        Xunit.Assert.True(not (isNull property), $"Missing property {typ.FullName}.{name}")
+        property.PropertyType |> shouldEqual expected
+
     let assertTypeAttribute name ns isAnonymous layout (typ: Type) =
         let attr = typ.GetCustomAttribute<XRoadTypeAttribute>()
         attr |> should not' (be Null)

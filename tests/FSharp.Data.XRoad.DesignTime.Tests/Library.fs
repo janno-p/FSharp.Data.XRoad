@@ -5,8 +5,33 @@ open FSharp.Data.XRoad.DesignTime
 open FSharp.Data.XRoad.MetaServices
 open FSharp.Data.XRoad.Schema
 open ProviderImplementation.ProvidedTypes
+open System.IO
 open System.Xml.Linq
 open Xunit
+
+[<Fact>]
+let ``An included XML schema with a numeric URI fragment is distinct from an inline schema`` () =
+    let path = Path.GetTempFileName()
+    try
+        File.WriteAllText(path, """
+            <xs:schema targetNamespace="urn:test" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <xs:complexType name="Included" />
+            </xs:schema>""")
+        let definitions = XElement.Parse("""
+            <wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                <wsdl:types>
+                    <xs:schema targetNamespace="urn:test">
+                        <xs:include schemaLocation="#0" />
+                        <xs:complexType name="Inline" />
+                    </xs:schema>
+                </wsdl:types>
+            </wsdl:definitions>""")
+        let schemas = Parser.parseSchema (System.Uri(path).AbsoluteUri) definitions
+        let types = schemas["urn:test"].Types
+        Assert.Contains(XName.Get("Inline", "urn:test"), types.Keys)
+        Assert.Contains(XName.Get("Included", "urn:test"), types.Keys)
+    finally
+        File.Delete(path)
 
 let private generateTypesFiltered filter serviceId =
     Assert.SkipWhen(System.String.IsNullOrWhiteSpace Common.host, "Set Host in appsettings.user.json to run the X-Road integration tests.")

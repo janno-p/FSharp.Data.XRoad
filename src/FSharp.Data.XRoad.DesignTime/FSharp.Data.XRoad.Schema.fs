@@ -336,10 +336,7 @@ and SchemaNode =
       ElementGroups: IDictionary<XName,ElementGroupSpec>}
     /// Merge schema node with another defining same namespace.
     member this.Merge(other: SchemaNode) =
-        if this.QualifiedAttributes <> other.QualifiedAttributes then
-            failwith "Same namespace has inconsistent values for qualified attributes in different schema files."
-        if this.QualifiedElements <> other.QualifiedElements then
-            failwith "Same namespace has inconsistent values for qualified elements in different schema files."
+        // Local declarations already carry the qualification resolved in their own schema.
         other.Attributes |> Seq.iter this.Attributes.Add
         other.Elements |> Seq.iter this.Elements.Add
         other.Types |> Seq.iter this.Types.Add
@@ -904,21 +901,28 @@ module Parser =
                           | _ -> failwith $"Unable to detect uri `%s{path}` in the context of `%A{uri}`."
         | _ -> failwith $"Could not resolve uri `%s{path}`."
 
+    type private SchemaSource =
+        | External of Uri
+        | Inline of documentUri: Uri * index: int
+        member this.BaseUri =
+            match this with
+            | External uri | Inline(uri, _) -> uri
+
     /// Collect type definitions of imported schemas.
-    let rec private collectImportedSchemas schemaUri schemaLookup (documentSchemas: Map<_,XElement>) (imports: (XNamespace * string option) list) =
+    let rec private collectImportedSchemas schemaUri schemaLookup (documentSchemas: Set<string>) (imports: (XNamespace * string option) list) =
         imports
         |> List.filter
             (fun (ns, _) -> XmlNamespace.predefined |> List.exists ((=) ns.NamespaceName) |> not)
         |> List.iter
             (fun (ns, uri) ->
-                match uri, documentSchemas.TryFind(ns.NamespaceName) with
-                | None, Some _ -> ()
+                match uri, documentSchemas.Contains(ns.NamespaceName) with
+                | None, true -> ()
                 | _ ->
                     let path = (uri |> Option.defaultValue ns.NamespaceName) |> fixUri schemaUri
                     let schemaNode =
                         let doc = Http.getXDocument path
                         doc.Element (XName.Get("schema", XmlNamespace.Xsd))
-                        |> findSchemaNode path schemaLookup documentSchemas
+                        |> findSchemaNode (External path) schemaLookup documentSchemas
                     if schemaNode.TargetNamespace <> ns then
                         failwith $"Imported type schema targetNamespace `%s{schemaNode.TargetNamespace.NamespaceName}` does not match with expected namespace value `%s{ns.NamespaceName}` on import element.")
 
@@ -932,20 +936,20 @@ module Parser =
                 let schemaNode =
                     let doc = Http.getXDocument path
                     doc.Element(XName.Get("schema", XmlNamespace.Xsd))
-                    |> findSchemaNode path schemaLookup documentSchemas
+                    |> findSchemaNode (External path) schemaLookup documentSchemas
                 if schemaNode.TargetNamespace <> targetNamespace then
                     failwith "Included type schema should define same target namespace as the schema including it.")
 
-    /// Parses all definitions in given schema node.
-    and private findSchemaNode (schemaUri: Uri) (schemaLookup: Dictionary<string * string, SchemaNode>) documentSchemas node =
+    /// Cache each schema before following its imports and includes, which may be cyclic.
+    and private findSchemaNode source (schemaLookup: Dictionary<string * SchemaSource, SchemaNode>) documentSchemas node =
         let schemaNode = SchemaNode.FromNode(node)
-        // Use previously parsed schema if present.
-        match schemaLookup.TryGetValue((schemaNode.TargetNamespace.NamespaceName, schemaUri.ToString())) with
+        let key = schemaNode.TargetNamespace.NamespaceName, source
+        match schemaLookup.TryGetValue(key) with
         | false, _ ->
             let schema, includes, imports = node |> parseSchemaNode schemaNode
-            schemaLookup.Add((schemaNode.TargetNamespace.NamespaceName, schemaUri.ToString()), schema)
-            imports |> collectImportedSchemas (Some schemaUri) schemaLookup documentSchemas
-            includes |> collectIncludedSchemas schema.TargetNamespace (Some schemaUri) schemaLookup documentSchemas
+            schemaLookup.Add(key, schema)
+            imports |> collectImportedSchemas (Some source.BaseUri) schemaLookup documentSchemas
+            includes |> collectIncludedSchemas schema.TargetNamespace (Some source.BaseUri) schemaLookup documentSchemas
             schema
         | true, schema -> schema
 
@@ -965,19 +969,17 @@ module Parser =
             let schemaLookup = Dictionary<_,_>()
             let uri = fixUri None path
             let documentSchemas = getDocumentSchemas typesNode
-            let documentSchemaLookup =
-                documentSchemas
-                |> List.choose (fun (ns, schemaNode) -> ns |> Option.map (fun ns -> (ns, schemaNode)))
-                |> Map.ofList
+            let documentNamespaces = documentSchemas |> List.choose fst |> Set.ofList
             documentSchemas
-            |> List.iter
-                (fun (ns, node) ->
+            |> List.iteri
+                (fun i (ns, node) ->
                     match ns with
                     | None ->
                         let schemaNode = SchemaNode.FromNode(node)
                         let _, _, imports = parseSchemaNode schemaNode node
-                        imports |> collectImportedSchemas (Some uri) schemaLookup documentSchemaLookup
-                    | Some _ -> findSchemaNode uri schemaLookup documentSchemaLookup node |> ignore)
+                        imports |> collectImportedSchemas (Some uri) schemaLookup documentNamespaces
+                    | Some _ ->
+                        findSchemaNode (Inline(uri, i)) schemaLookup documentNamespaces node |> ignore)
             schemaLookup
             |> Seq.fold (fun (mergedSchemas: Dictionary<string,SchemaNode>) kvp ->
                 match mergedSchemas.TryGetValue (fst kvp.Key) with
