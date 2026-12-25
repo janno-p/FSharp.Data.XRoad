@@ -14,7 +14,7 @@ open System.Xml.XPath
 
 [<AutoOpen>]
 module internal Helpers =
-    let [<Literal>] FAULT_PATH = "/*[local-name()='Envelope' and namespace-uri()='http://schemas.xmlsoap.org/soap/envelope/']/*[local-name()='Body' and namespace-uri()='http://schemas.xmlsoap.org/soap/envelope/']/*[faultCode|faultString]"
+    let [<Literal>] FAULT_PATH = "/*[local-name()='Envelope' and namespace-uri()='http://schemas.xmlsoap.org/soap/envelope/']/*[local-name()='Body' and namespace-uri()='http://schemas.xmlsoap.org/soap/envelope/']/*[faultCode|faultString|faultcode|faultstring]"
 
 type internal XRoadFault(faultCode: string, faultString) =
     inherit Exception(faultString)
@@ -22,7 +22,21 @@ type internal XRoadFault(faultCode: string, faultString) =
     member val FaultString = faultString with get
 
 type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoadRequest, methodMap: MethodMap) =
-    let response: WebResponse = request.GetResponse()
+    // HttpWebRequest raises WebException for SOAP faults sent with HTTP status 500.
+    let isXmlResponse (response: WebResponse) =
+        match response |> Option.ofObj |> Option.bind (fun r -> Option.ofObj r.ContentType) with
+        | Some(contentType) ->
+            [ "text/xml"; "multipart/related" ]
+            |> List.exists (fun x -> contentType.StartsWith(x, StringComparison.OrdinalIgnoreCase))
+        | None -> false
+
+    let response, httpError =
+        try
+            request.GetResponse(), None
+        with :? WebException as e when isXmlResponse e.Response ->
+            e.Response, Some(e)
+
+    let mutable ownsResponse = true
     let stream = new MemoryStream()
 
     let checkXRoadFault (stream: Stream) =
@@ -33,8 +47,8 @@ type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoa
         match nav.SelectSingleNode(FAULT_PATH) with
         | null -> ()
         | node ->
-            let faultCode = node.SelectSingleNode("./faultCode")
-            let faultString = node.SelectSingleNode("./faultString")
+            let faultCode = node.SelectSingleNode("./faultCode|./faultcode")
+            let faultString = node.SelectSingleNode("./faultString|./faultstring")
             let nodeToString = Option.ofObj >> Option.map (fun x -> (x: XPathNavigator).InnerXml) >> Option.defaultValue ""
             raise (XRoadFault(faultCode |> nodeToString, faultString |> nodeToString))
 
@@ -52,7 +66,14 @@ type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoa
             atts |> List.iter (fun content -> this.Attachments.Add(content.ContentID, content))
             contentStream
 
-        content |> checkXRoadFault
+        match httpError with
+        | None -> content |> checkXRoadFault
+        | Some(e) ->
+            // Return the original HTTP error to the caller if there is no SOAP fault.
+            try content |> checkXRoadFault with :? XmlException -> ()
+            ownsResponse <- false
+            raise e
+
         content.Position <- 0L
         use reader = XmlReader.Create(content)
         if not (reader.MoveToElement(0, "Envelope", XmlNamespace.SoapEnv)) then
@@ -78,7 +99,7 @@ type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoa
     interface IDisposable with
         member _.Dispose() =
             stream.Dispose()
-            (response :> IDisposable).Dispose()
+            if ownsResponse then (response :> IDisposable).Dispose()
 
 and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: MethodMap, header: XRoadHeader) =
     let request =
