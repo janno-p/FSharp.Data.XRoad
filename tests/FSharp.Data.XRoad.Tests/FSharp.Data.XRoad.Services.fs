@@ -60,6 +60,24 @@ type ServiceTypes = GenerateTypesFromString<"""
             </xs:element>
             <xs:element name="helloService2" type="xs:string" />
             <xs:element name="helloServiceResponse2" type="xs:string" />
+            <xs:element name="wrapped">
+                <xs:complexType>
+                    <xs:sequence>
+                        <xs:element name="value" type="xs:string" />
+                        <xs:sequence>
+                            <xs:element name="count" type="xs:int" />
+                            <xs:element name="value" type="xs:string" />
+                            <xs:sequence minOccurs="0">
+                                <xs:element name="note" type="xs:string" />
+                                <xs:choice>
+                                    <xs:element name="yes" type="xs:string" />
+                                    <xs:element name="no" type="xs:string" />
+                                </xs:choice>
+                            </xs:sequence>
+                        </xs:sequence>
+                    </xs:sequence>
+                </xs:complexType>
+            </xs:element>
         </xs:schema>
     </wsdl:types>
     <wsdl:message name="requestheader">
@@ -82,6 +100,9 @@ type ServiceTypes = GenerateTypesFromString<"""
     <wsdl:message name="helloServiceResponse2">
         <wsdl:part name="body" element="tns:helloServiceResponse2"/>
     </wsdl:message>
+    <wsdl:message name="wrapped">
+        <wsdl:part name="body" element="tns:wrapped"/>
+    </wsdl:message>
     <wsdl:portType name="testServicePortType">
         <wsdl:operation name="helloService">
             <wsdl:input message="tns:helloService"/>
@@ -91,9 +112,18 @@ type ServiceTypes = GenerateTypesFromString<"""
             <wsdl:input message="tns:helloService2"/>
             <wsdl:output message="tns:helloServiceResponse2"/>
         </wsdl:operation>
+        <wsdl:operation name="wrapped">
+            <wsdl:input message="tns:wrapped"/>
+            <wsdl:output message="tns:helloServiceResponse2"/>
+        </wsdl:operation>
     </wsdl:portType>
     <wsdl:binding name="testServiceBinding" type="tns:testServicePortType">
         <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http" />
+        <wsdl:operation name="wrapped">
+            <soap:operation soapAction="" style="document" />
+            <wsdl:input><soap:body parts="body" use="literal"/></wsdl:input>
+            <wsdl:output><soap:body parts="body" use="literal"/></wsdl:output>
+        </wsdl:operation>
         <wsdl:operation name="helloService">
             <wsdl:documentation>
                 <xrd:title xml:lang="et">Isikute nimekirja küsimine nime järgi</xrd:title>
@@ -165,6 +195,22 @@ let ``Generates uri uri constructor for port type`` () =
     let uri = Uri("urn:test")
     let service = ServiceTypes.testService.testServicePort(uri)
     service.Uri |> shouldEqual uri
+
+[<Fact>]
+let ``Nested sequences in a request wrapper generate ordered operation parameters`` () =
+    let port = typeof<ServiceTypes.testService.testServicePort>
+    let operation = port.GetMethod("wrapped")
+    operation |> should not' (be Null)
+    let parameters = operation.GetParameters()
+    parameters |> Array.map _.Name |> shouldEqual [| "header"; "value"; "count"; "value2"; "note"; "choiceArg1" |]
+    parameters[4].ParameterType |> shouldEqual typeof<Optional.Option<string>>
+    let serializeRequest = serialize port "http://test.x-road.eu/" (SerializerContext()) "wrapped"
+    let noChoice = Optional.Option.None<ServiceTypes.testService.testServicePort.wrappedChoiceArg1Type>()
+    let xml = serializeRequest [| "first"; 2; "last"; Optional.Option.None<string>(); noChoice |]
+    Assert.Contains("<tns:wrapped><value>first</value><count>2</count><value>last</value></tns:wrapped>", xml)
+    let choice = ServiceTypes.testService.testServicePort.wrappedChoiceArg1Type.New_yes("ok")
+    let withChoice = serializeRequest [| "first"; 2; "last"; Optional.Option.Some<string>("text"); Optional.Option.Some<_>(choice) |]
+    Assert.Contains("<value>last</value><note>text</note><yes>ok</yes></tns:wrapped>", withChoice)
 
 [<Fact>]
 let ``Generated operation serializes its request in the SOAP body`` () =

@@ -85,7 +85,8 @@ type ComplexTypes = GenerateTypesFromString<"""
                 </xs:complexType>
             </xs:element>
         </xs:schema>
-        <xs:schema targetNamespace="http://test.x-road.eu/" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:schema targetNamespace="http://test.x-road.eu/" xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                   elementFormDefault="qualified" attributeFormDefault="qualified">
             <xs:complexType name="TypeFromOtherSchema">
                 <xs:sequence>
                     <xs:element name="Value" type="xs:string" />
@@ -233,7 +234,11 @@ let ``Can use types from multiple schemas with same namespace`` () =
     let definedTypes = typeof<ComplexTypes.DefinedTypes.EuXRoadTest>
     let typeFromOtherSchema = definedTypes.GetNestedType("TypeFromOtherSchema")
     typeFromOtherSchema |> should not' (be Null)
-    typeFromOtherSchema.GetProperty("Value").PropertyType |> should be (sameAs typeof<string>)
+    assertPropertyType typeFromOtherSchema "Value" typeof<string>
     let withTypeFromOtherSchema = definedTypes.GetNestedType("WithTypeFromOtherSchema")
     withTypeFromOtherSchema |> should not' (be Null)
-    withTypeFromOtherSchema.GetProperty("Prop").PropertyType |> should be (sameAs typeFromOtherSchema)
+    assertPropertyType withTypeFromOtherSchema "Prop" typeFromOtherSchema
+    let elementNamespace (typ: System.Type) name =
+        typ.GetProperty(name).GetCustomAttribute<XRoadElementAttribute>().Namespace
+    elementNamespace typeFromOtherSchema "Value" |> should equal "http://test.x-road.eu/"
+    elementNamespace withTypeFromOtherSchema "Prop" |> should equal ""

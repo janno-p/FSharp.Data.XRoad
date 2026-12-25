@@ -275,7 +275,6 @@ type PropertyMap =
       GetMethod: MethodInfo option
       SetMethod: MethodInfo option
       HasValueMethod: MethodInfo option }
-    member this.HasOptionalElement with get() = match this.Element with Some(_, _, true) -> true | _ -> false
 
 type ArrayMap =
     { Type: Type
@@ -295,7 +294,6 @@ type ArrayMap =
           GetMethod = None
           SetMethod = None
           HasValueMethod = None }
-    member this.HasOptionalElement with get() = match this.Element with Some(_, _, true) -> true | _ -> false
 
 type Property =
     | Individual of PropertyMap
@@ -318,7 +316,8 @@ type Property =
             | Individual(x) -> x.SimpleTypeName
             | Array _ -> Some(XmlQualifiedName("Array", XmlNamespace.SoapEnc))
     member this.HasValueMethod with get() = match this with | Individual(x) -> x.HasValueMethod | Array(x) -> x.HasValueMethod
-    member this.HasOptionalElement with get() = match this with Individual(x) -> x.HasOptionalElement | Array(x) -> x.HasOptionalElement
+    // A choice has no wrapper element, but its CLR value can still be optional.
+    member this.IsOptional = this.HasValueMethod.IsSome
 
 let firstRequired (properties: Property list) =
     properties
@@ -599,7 +598,7 @@ module EmitSerialization =
             }
 
     let emitOptionalFieldSerialization (property: Property) emitContent =
-        if not property.HasOptionalElement then emitContent else
+        if not property.IsOptional then emitContent else
         emit' {
             merge (emitPropertyWrapperSerialization property)
             declare_variable (lazy (declareLocal property.HasValueMethod.Value.DeclaringType)) (fun optionalType -> emit' {
@@ -714,7 +713,7 @@ module EmitSerialization =
     let emitPropertyValue (property: Property) (typ: Type) = emit' {
         merge (emitPropertyWrapperSerialization property)
         merge (
-            if not property.HasOptionalElement then id else emit' {
+            if not property.IsOptional then id else emit' {
                 declare_variable (lazy (declareLocal property.HasValueMethod.Value.DeclaringType)) (fun opt -> emit' {
                     stloc opt
                     ldloca opt
@@ -946,7 +945,7 @@ module EmitDeserialization =
             merge (emitPropertyWrapperDeserialization propertyMap.Wrapper)
             ldloc x
             merge (
-                if propertyMap.HasOptionalElement then (emit' {
+                if propertyMap.HasValueMethod.IsSome then (emit' {
                     call (optionalSomeMethod.MakeGenericMethod([| propertyMap.TypeMap.Type |]))
                 }) else id
             )
@@ -1054,7 +1053,7 @@ module EmitDeserialization =
                             merge (emitPropertyWrapperDeserialization arrayMap.Wrapper)
                             ldloc instance
                             merge (
-                                if arrayMap.HasOptionalElement then (emit' {
+                                if arrayMap.HasValueMethod.IsSome then (emit' {
                                     call (optionalSomeMethod.MakeGenericMethod([| arrayMap.Type |]))
                                 }) else id
                             )
@@ -1066,26 +1065,44 @@ module EmitDeserialization =
 
     let emitMatchType property =
         match property with
-        | Some(Individual { TypeMap = { Layout = Some(LayoutKind.Choice) } as typeMap })
-        | Some(Array { Element = None; ItemTypeMap = { Layout = Some(LayoutKind.Choice) } as typeMap }) ->
+        | Individual { Element = None; TypeMap = { Layout = Some(LayoutKind.Sequence | LayoutKind.Choice) } as typeMap }
+        | Array { Element = None; ItemTypeMap = { Layout = Some(LayoutKind.Choice) } as typeMap } ->
             emit' {
                 ldarg_0
                 call typeMap.Deserialization.MatchType
             }
-        | None
-        | Some(Individual { Element = None })
-        | Some(Array { Element = None; ItemElement = None }) ->
+        | Individual { Element = None }
+        | Array { Element = None; ItemElement = None } ->
             emit' {
                 ldc_i4_0
             }
-        | Some(Individual { Element = Some(name,_,_) })
-        | Some(Array { Element = Some(name,_,_) })
-        | Some(Array { Element = None; ItemElement = Some(name,_,_) }) ->
+        | Individual { Element = Some(name,_,_) }
+        | Array { Element = Some(name,_,_) }
+        | Array { Element = None; ItemElement = Some(name,_,_) } ->
             emit' {
                 ldarg_0
                 ldstr name.LocalName
                 ldstr name.NamespaceName
                 call_expr <@ (null: XmlReader).IsMatchingElement("", "") @>
+            }
+
+    /// A choice can start with any alternative. A sequence can start with any leading
+    /// optional member or its first required member.
+    let rec emitMatchTypeMethod layout (properties: Property list) =
+        match properties with
+        | [] -> emit' { ldc_i4_0; ret }
+        | property::rest when rest.IsEmpty || (layout = LayoutKind.Sequence && not property.IsOptional) ->
+            emit' { merge (emitMatchType property); ret }
+        | property::rest ->
+            emit' {
+                merge (emitMatchType property)
+                define_label (fun next -> emit' {
+                    brfalse next
+                    ldc_i4_1
+                    ret
+                    set_marker next
+                })
+                merge (emitMatchTypeMethod layout rest)
             }
 
     let emitPropertyDeserialization depthVar property = emit' {
@@ -1132,13 +1149,15 @@ module EmitDeserialization =
                         | Individual { Element = Some(name,_,isOptional) }
                         | Array { Element = Some(name,_,isOptional) } ->
                             emit' {
-                                ldarg_0
-                                ldstr name.LocalName
-                                ldstr name.NamespaceName
-                                call_expr <@ (null: XmlReader).IsMatchingElement("", "") @>
+                                merge (emitMatchType property)
                                 brtrue markDeserialize
                                 merge (if isOptional then (emit' { br markNext }) else (emitWrongElementException (safe name) property.Wrapper))
                                 set_marker markDeserialize
+                            }
+                        | Individual { TypeMap = { Layout = Some LayoutKind.Choice } } when property.IsOptional ->
+                            emit' {
+                                merge (emitMatchType property)
+                                brfalse markNext
                             }
                         | _ -> id
                     )
@@ -1264,13 +1283,8 @@ and createTypeSerializers isEncoded (typeMap: TypeMap) =
 
     typeMap.Deserialization.MatchType |> defineMethod (
         match properties with
-        | [Individual { Element = None }] | [Array { Element = None; ItemElement = None }] ->
-            DefaultImplementations.matchType
-        | _ ->
-            emit' {
-                merge (EmitDeserialization.emitMatchType (properties |> List.tryHead))
-                ret
-            }
+        | InlineContent _ -> DefaultImplementations.matchType
+        | _ -> EmitDeserialization.emitMatchTypeMethod LayoutKind.Sequence properties
     )
 
     exns1 @ exns2
@@ -1403,39 +1417,10 @@ and createChoiceTypeSerializers isEncoded (properties: Property list) (choiceMap
             ret
         })
 
-    let genMatch () =
-        choiceMap.Deserialization.MatchType |> defineMethod (emit' {
-            define_label (fun markReturn ->
-                let rec generate (properties: Property list) =
-                    match properties with
-                    | [] ->
-                        emit' {
-                            ldc_i4_0
-                            br markReturn
-                        }
-                    | property::other ->
-                        emit' {
-                            merge (EmitDeserialization.emitMatchType (Some property))
-                            define_label (fun label -> emit' {
-                                brfalse label
-                                ldc_i4_1
-                                br markReturn
-                                set_marker label
-                            })
-                            nop
-                            merge (generate other)
-                        }
-                emit' {
-                    merge (generate properties)
-                    set_marker markReturn
-                })
-            ret
-        })
-
     genSerialization ()
     genContentDeserialization ()
     genDeserialization ()
-    genMatch ()
+    choiceMap.Deserialization.MatchType |> defineMethod (EmitDeserialization.emitMatchTypeMethod LayoutKind.Choice properties)
 
 and private createTypeMap (isEncoded: bool) (typ: Type) =
     let serialization, deserialization = typ |> Serialization.Create, typ |> Deserialization.Create
