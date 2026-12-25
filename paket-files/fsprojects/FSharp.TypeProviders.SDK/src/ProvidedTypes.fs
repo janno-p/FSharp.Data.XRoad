@@ -6,6 +6,7 @@ namespace ProviderImplementation.ProvidedTypes
 
 #nowarn "1182"
 #nowarn "3370"
+#nowarn "0044" // This construct is deprecated. Formatter-based serialization is obsolete and should not be used.
 
 // This file contains a set of helper types and methods for providing types in an implementation
 // of ITypeProvider.
@@ -277,23 +278,32 @@ module Utils =
             else
                 m
 
+    /// True when both Public and NonPublic visibility flags are set — every member passes the canBind* filter.
+    /// Used to short-circuit the Array.filter allocation on the common bindAll path.
+    let inline isVisibilityBindAll (bindingFlags: BindingFlags) =
+        hasFlag bindingFlags BindingFlags.Public && hasFlag bindingFlags BindingFlags.NonPublic
+
+    /// Shared visibility predicate used by the typed canBind* helpers below.
+    let inline canBindByVisibility (bindingFlags: BindingFlags) (isPublic: bool) =
+        hasFlag bindingFlags BindingFlags.Public && isPublic || hasFlag bindingFlags BindingFlags.NonPublic && not isPublic
+
     let canBindConstructor (bindingFlags: BindingFlags) (c: ConstructorInfo) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsPublic
+        canBindByVisibility bindingFlags c.IsPublic
 
     let canBindMethod (bindingFlags: BindingFlags) (c: MethodInfo) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsPublic
+        canBindByVisibility bindingFlags c.IsPublic
 
     let canBindProperty (bindingFlags: BindingFlags) (c: PropertyInfo) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsPublic
+        canBindByVisibility bindingFlags c.IsPublic
 
     let canBindField (bindingFlags: BindingFlags) (c: FieldInfo) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsPublic
+        canBindByVisibility bindingFlags c.IsPublic
 
     let canBindEvent (bindingFlags: BindingFlags) (c: EventInfo) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsPublic
+        canBindByVisibility bindingFlags c.IsPublic
 
     let canBindNestedType (bindingFlags: BindingFlags) (c: Type) =
-            hasFlag bindingFlags BindingFlags.Public && c.IsNestedPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsNestedPublic
+        hasFlag bindingFlags BindingFlags.Public && c.IsNestedPublic || hasFlag bindingFlags BindingFlags.NonPublic && not c.IsNestedPublic
 
     // We only want to return source types "typeof<Void>" values as _target_ types in one very specific location due to a limitation in the
     // F# compiler code for multi-targeting.
@@ -671,7 +681,20 @@ type ProvidedTypeSymbol(kind: ProvidedTypeSymbolKind, typeArgs: Type list, typeB
         | ProvidedTypeSymbolKind.FSharpTypeAbbreviation _, _ -> 3092
         | c -> failwithf "unreachable %O" c
 
-    override this.Equals(other: obj) = eqTypeObj this other
+    override this.Equals(other: obj) =
+        // FSharpTypeAbbreviation types (unit-of-measure abbreviations) are not generic/array/pointer/byref,
+        // so eqTypes falls through to ty1.Equals(box ty2), which would call eqTypeObj → eqTypes → loop.
+        // Break the cycle by doing a direct structural comparison for this case.
+        match kind with
+        | ProvidedTypeSymbolKind.FSharpTypeAbbreviation (asm1, ns1, path1) ->
+            match other with
+            | :? ProvidedTypeSymbol as otherPts ->
+                match otherPts.Kind with
+                | ProvidedTypeSymbolKind.FSharpTypeAbbreviation (asm2, ns2, path2) ->
+                    asm1 = asm2 && ns1 = ns2 && path1 = path2
+                | _ -> false
+            | _ -> false
+        | _ -> eqTypeObj this other
 
     override this.Equals(otherTy: Type) = eqTypes this otherTy
 
@@ -704,7 +727,10 @@ type ProvidedTypeSymbol(kind: ProvidedTypeSymbolKind, typeArgs: Type list, typeB
 
     override this.GetEvent(_name, _bindingFlags) = notRequired this "GetEvent" this.FullName
 
-    override this.GetNestedType(_name, _bindingFlags) = notRequired this "GetNestedType" this.FullName
+    override this.GetNestedType(name, bindingFlags) =
+        match kind with
+        | ProvidedTypeSymbolKind.Generic gty -> gty.GetNestedType(name, bindingFlags)
+        | _ -> notRequired this "GetNestedType" this.FullName
 
     override this.GetConstructors _bindingFlags = notRequired this "GetConstructors" this.FullName
 
@@ -716,7 +742,10 @@ type ProvidedTypeSymbol(kind: ProvidedTypeSymbolKind, typeArgs: Type list, typeB
 
     override this.GetEvents _bindingFlags = notRequired this "GetEvents" this.FullName
 
-    override this.GetNestedTypes _bindingFlags = notRequired this "GetNestedTypes" this.FullName
+    override this.GetNestedTypes bindingFlags =
+        match kind with
+        | ProvidedTypeSymbolKind.Generic gty -> gty.GetNestedTypes(bindingFlags)
+        | _ -> notRequired this "GetNestedTypes" this.FullName
 
     override this.GetMembers _bindingFlags = notRequired this "GetMembers" this.FullName
 
@@ -1007,7 +1036,7 @@ and ProvidedConstructor(isTgt: bool, attrs: MethodAttributes, parameters: Provid
     new (parameters, methodAttributes, invokeCode) =
         ProvidedConstructor(false, methodAttributes, Array.ofList parameters, invokeCode, None, false, K [| |])
 
-    member _.IsTypeInitializer
+    member __.IsTypeInitializer
         with get() = isStatic() && hasFlag attrs MethodAttributes.Private
         and set(v) =
             let typeInitializerAttributes = MethodAttributes.Static ||| MethodAttributes.Private
@@ -1375,11 +1404,15 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
         | TypeContainer.Namespace _, Some logger when not isTgt -> logger (sprintf "Creating ProvidedTypeDefinition %s [%d]" className (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this))
         | _ -> ()
 
-    static let defaultAttributes (isErased, isSealed, isInterface, isAbstract) =
+    // Shared mutable logger cell; must be a static let so the same ref is returned on every access.
+    static let loggerRef: (string -> unit) option ref = ref None
+
+    static let defaultAttributes (isErased, isSealed, isInterface, isAbstract, isStruct) =
         TypeAttributes.Public |||
         (if isInterface then TypeAttributes.Interface ||| TypeAttributes.Abstract
             elif isAbstract then TypeAttributes.Abstract
             else TypeAttributes.Class) |||
+        (if isStruct then TypeAttributes.SequentialLayout else enum 0) |||
         (if isSealed && not isInterface && not isAbstract then TypeAttributes.Sealed else enum 0) |||
         enum (if isErased then int32 TypeProviderTypeAttributes.IsErased else 0)
 
@@ -1403,6 +1436,16 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
     let methodOverrides = ResizeArray<ProvidedMethod * MethodInfo>()
     let methodOverridesQueue = ResizeArray<unit -> (ProvidedMethod * MethodInfo)[]>()
 
+    // The F# compiler may realize a single ProvidedTypeDefinition's members from multiple threads
+    // (e.g. ParallelCompilation, on by default in recent .NET SDKs). Realizing the delayed member/
+    // interface/override queues and the bindings cache mutates plain ResizeArray/Dictionary state,
+    // so without this guard the delayed factories can run more than once and the backing lists can
+    // be corrupted by concurrent Add calls. Monitor is re-entrant, so a factory that reenters this
+    // same type's realization on the same thread is fine. The queue writers (AddMember et al.) stay
+    // unlocked by design: they run either during provider construction, before the compiler observes
+    // the type, or from a delayed factory that already holds this lock via realization.
+    let realizationLock = obj()
+
     do match backingDataSource with
         | None -> ()
         | Some (_, getFreshMembers, getFreshInterfaces, getFreshMethodOverrides) ->
@@ -1418,8 +1461,14 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
     let moreMembers() =
         membersQueue.Count > 0 || checkFreshMembers()
 
-    let evalMembers() =
+    // Save some common lookups for provided types with lots of members
+    let mutable bindings :  Dictionary<int32, obj> = null
+
+    let evalMembersUnsafe() =
         if moreMembers() then
+            // every cached lookup table is out of date once more members arrive
+            if not (isNull bindings) then bindings.Clear()
+
             // re-add the getFreshMembers call from the backingDataSource to make sure we fetch the latest translated members from the source model
             match backingDataSource with
             | None -> ()
@@ -1444,14 +1493,16 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
                             members.Add (e.GetRemoveMethod true)
                     | _ -> ()
 
+    // The backing list read must stay inside the lock: another thread's realization can
+    // Add to the list (a backingDataSource can report fresh members repeatedly) while an
+    // unlocked ToArray/GetRange/Count is mid-copy - a torn array or ArgumentException.
     let getMembers() =
-        evalMembers()
-        members.ToArray()
-
-    // Save some common lookups for provided types with lots of members
-    let mutable bindings :  Dictionary<int32, obj> = null
+        lock realizationLock (fun () ->
+            evalMembersUnsafe()
+            members.ToArray())
 
     let save (key: BindingFlags) f : 'T =
+      lock realizationLock (fun () ->
         let key = int key
 
         if isNull bindings then
@@ -1462,9 +1513,9 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
         else
             let res = f () // this will refresh the members
             bindings.[key] <- box res
-            res
+            res)
 
-    let evalInterfaces() =
+    let evalInterfacesUnsafe() =
         if interfacesQueue.Count > 0 then
             let elems = interfacesQueue |> Seq.toArray // take a copy in case more elements get added
             interfacesQueue.Clear()
@@ -1477,10 +1528,11 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
                 interfacesQueue.Add getInterfaces
 
     let getInterfaces() =
-        evalInterfaces()
-        interfaceImpls.ToArray()
+        lock realizationLock (fun () ->
+            evalInterfacesUnsafe()
+            interfaceImpls.ToArray())
 
-    let evalMethodOverrides () =
+    let evalMethodOverridesUnsafe () =
         if methodOverridesQueue.Count > 0 then
             let elems = methodOverridesQueue |> Seq.toArray // take a copy in case more elements get added
             methodOverridesQueue.Clear()
@@ -1493,8 +1545,9 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
                 methodOverridesQueue.Add getFreshMethodOverrides
 
     let getFreshMethodOverrides () =
-        evalMethodOverrides ()
-        methodOverrides.ToArray()
+        lock realizationLock (fun () ->
+            evalMethodOverridesUnsafe()
+            methodOverrides.ToArray())
 
     let customAttributesImpl = CustomAttributesImpl(isTgt, customAttributesData)
 
@@ -1504,25 +1557,29 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
 
     override __.GetCustomAttributesData() = customAttributesImpl.GetCustomAttributesData()
 
-    new (assembly:Assembly, namespaceName, className, baseType, ?hideObjectMethods, ?nonNullable, ?isErased, ?isSealed, ?isInterface, ?isAbstract) =
+    new (assembly:Assembly, namespaceName, className, baseType, ?hideObjectMethods, ?nonNullable, ?isErased, ?isSealed, ?isInterface, ?isAbstract, ?isStruct) =
         let isErased = defaultArg isErased true
         let isSealed = defaultArg isSealed true
         let isInterface = defaultArg isInterface false
         let isAbstract = defaultArg isAbstract false
+        let isStruct = defaultArg isStruct false
         let nonNullable = defaultArg nonNullable false
         let hideObjectMethods = defaultArg hideObjectMethods false
-        let attrs = defaultAttributes (isErased, isSealed, isInterface, isAbstract)
+        let baseType = if isStruct && Option.isNone baseType then Some typeof<System.ValueType> else baseType
+        let attrs = defaultAttributes (isErased, isSealed, isInterface, isAbstract, isStruct)
         //if not isErased && assembly.GetType().Name <> "ProvidedAssembly" then failwithf "a non-erased (i.e. generative) ProvidedTypeDefinition '%s.%s' was placed in an assembly '%s' that is not a ProvidedAssembly" namespaceName className (assembly.GetName().Name)
         ProvidedTypeDefinition(false, TypeContainer.Namespace (K assembly, namespaceName), className, K baseType, attrs, K None, K [], None, None, K [| |], nonNullable, hideObjectMethods, defaultTypeBuilder)
 
-    new (className:string, baseType, ?hideObjectMethods, ?nonNullable, ?isErased, ?isSealed, ?isInterface, ?isAbstract) =
+    new (className:string, baseType, ?hideObjectMethods, ?nonNullable, ?isErased, ?isSealed, ?isInterface, ?isAbstract, ?isStruct) =
         let isErased = defaultArg isErased true
         let isSealed = defaultArg isSealed true
         let isInterface = defaultArg isInterface false
         let isAbstract = defaultArg isAbstract false
+        let isStruct = defaultArg isStruct false
         let nonNullable = defaultArg nonNullable false
         let hideObjectMethods = defaultArg hideObjectMethods false
-        let attrs = defaultAttributes (isErased, isSealed, isInterface, isAbstract)
+        let baseType = if isStruct && Option.isNone baseType then Some typeof<System.ValueType> else baseType
+        let attrs = defaultAttributes (isErased, isSealed, isInterface, isAbstract, isStruct)
         ProvidedTypeDefinition(false, TypeContainer.TypeToBeDecided, className, K baseType, attrs, K None, K [], None, None, K [| |], nonNullable, hideObjectMethods, defaultTypeBuilder)
 
     // state ops
@@ -1590,7 +1647,7 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
     override __.GetNestedTypes bindingFlags =
         (//save ("nested", bindingFlags, None) (fun () ->
             getMembers()
-            |> Array.choose (function :? Type as m when memberBinds true bindingFlags false m.IsPublic || m.IsNestedPublic -> Some m | _ -> None)
+            |> Array.choose (function :? Type as m when canBindNestedType bindingFlags m -> Some m | _ -> None)
             |> (if hasFlag bindingFlags BindingFlags.DeclaredOnly || isNull this.BaseType then id else (fun mems -> Array.append mems (this.ErasedBaseType.GetNestedTypes(bindingFlags)))))
 
     override this.GetConstructorImpl(bindingFlags, _binder, _callConventions, _types, _modifiers) =
@@ -1599,45 +1656,49 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
         if xs.Length > 0 then xs.[0] else null
 
     override __.GetMethodImpl(name, bindingFlags, _binderBinder, _callConvention, _types, _modifiers): MethodInfo =
-        (//save ("methimpl", bindingFlags, Some name) (fun () ->
-            // This is performance critical for large spaces of provided methods and properties
-            // Save a table of the methods grouped by name
-            let table =
-                save (bindingFlags ||| BindingFlags.InvokeMethod) (fun () ->
-                    let methods = this.GetMethods bindingFlags
-                    methods |> Seq.groupBy (fun m -> m.Name) |> Seq.map (fun (k, v) -> k, Seq.toArray v) |> dict)
-
-            let xs = match table.TryGetValue name with | true, tn -> tn | false, _ -> [| |]
-            //let xs = this.GetMethods bindingFlags |> Array.filter (fun m -> m.Name = name)
-            if xs.Length > 1 then failwithf "GetMethodImpl. not support overloads, name = '%s', methods - '%A', callstack = '%A'" name xs Environment.StackTrace
-            if xs.Length > 0 then xs.[0] else null)
+        // This is performance critical for large spaces of provided methods and properties.
+        // Build a name→methods table once per bindingFlags combination and cache it.
+        let table =
+            save (bindingFlags ||| BindingFlags.InvokeMethod) (fun () ->
+                let methods = this.GetMethods bindingFlags
+                methods |> Seq.groupBy (fun m -> m.Name) |> Seq.map (fun (k, v) -> k, Seq.toArray v) |> dict)
+        let xs = match table.TryGetValue name with | true, tn -> tn | false, _ -> [| |]
+        if xs.Length > 1 then failwithf "GetMethodImpl. not support overloads, name = '%s', methods - '%A', callstack = '%A'" name xs Environment.StackTrace
+        if xs.Length > 0 then xs.[0] else null
 
     override this.GetField(name, bindingFlags) =
-        (//save ("field1", bindingFlags, Some name) (fun () ->
-            let xs = this.GetFields bindingFlags |> Array.filter (fun m -> m.Name = name)
-            if xs.Length > 0 then xs.[0] else null)
+        let table =
+            save (bindingFlags ||| BindingFlags.GetField) (fun () ->
+                this.GetFields bindingFlags |> Seq.map (fun f -> f.Name, f) |> dict)
+        match table.TryGetValue name with | true, f -> f | false, _ -> null
 
     override __.GetPropertyImpl(name, bindingFlags, _binder, _returnType, _types, _modifiers) =
-        (//save ("prop1", bindingFlags, Some name) (fun () ->
-            let table =
-                save (bindingFlags ||| BindingFlags.GetProperty) (fun () ->
-                    let methods = this.GetProperties bindingFlags
-                    methods |> Seq.groupBy (fun m -> m.Name) |> Seq.map (fun (k, v) -> k, Seq.toArray v) |> dict)
-            let xs = match table.TryGetValue name with | true, tn -> tn | false, _ -> [| |]
-            //let xs = this.GetProperties bindingFlags |> Array.filter (fun m -> m.Name = name)
-            if xs.Length > 0 then xs.[0] else null)
+        let table =
+            save (bindingFlags ||| BindingFlags.GetProperty) (fun () ->
+                let methods = this.GetProperties bindingFlags
+                methods |> Seq.groupBy (fun m -> m.Name) |> Seq.map (fun (k, v) -> k, Seq.toArray v) |> dict)
+        let xs = match table.TryGetValue name with | true, tn -> tn | false, _ -> [| |]
+        if xs.Length > 0 then xs.[0] else null
 
     override __.GetEvent(name, bindingFlags) =
-        (//save ("event1", bindingFlags, Some name) (fun () ->
-            let xs = this.GetEvents bindingFlags |> Array.filter (fun m -> m.Name = name)
-            if xs.Length > 0 then xs.[0] else null)
+        let table =
+            save (bindingFlags ||| BindingFlags.SetField) (fun () ->
+                this.GetEvents bindingFlags |> Seq.map (fun e -> e.Name, e) |> dict)
+        match table.TryGetValue name with | true, e -> e | false, _ -> null
 
     override __.GetNestedType(name, bindingFlags) =
-        (//save ("nested1", bindingFlags, Some name) (fun () ->
-            let xs = this.GetNestedTypes bindingFlags |> Array.filter (fun m -> m.Name = name)
-            if xs.Length > 0 then xs.[0] else null)
+        let table =
+            save (bindingFlags ||| BindingFlags.SetProperty) (fun () ->
+                this.GetNestedTypes bindingFlags |> Seq.map (fun t -> t.Name, t) |> dict)
+        match table.TryGetValue name with | true, t -> t | false, _ -> null
 
-    override __.GetInterface(_name, _ignoreCase) = notRequired this "GetInterface" this.Name
+    override __.GetInterface(name, ignoreCase) =
+        let sc = if ignoreCase then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+        this.GetInterfaces()
+        |> Array.tryFind (fun t ->
+            if name.Contains(".") then String.Equals(t.FullName, name, sc)
+            else String.Equals(t.Name, name, sc))
+        |> Option.toObj
 
     override __.GetInterfaces() = getInterfaces()
 
@@ -1660,7 +1721,7 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
                 | :? FieldInfo as m when memberBinds false bindingFlags m.IsStatic m.IsPublic -> yield (m :> _)
                 | :? PropertyInfo as m when memberBinds false bindingFlags m.IsStatic m.IsPublic -> yield (m :> _)
                 | :? EventInfo as m when memberBinds false bindingFlags m.IsStatic m.IsPublic -> yield (m :> _)
-                | :? Type as m when memberBinds true bindingFlags false m.IsPublic || m.IsNestedPublic -> yield (m :> _)
+                | :? Type as m when canBindNestedType bindingFlags m -> yield (m :> _)
                 | _ -> () |]
 
     override this.GetMember(name, mt, _bindingFlags) =
@@ -1708,7 +1769,11 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
     override __.IsSZArray = false
 #endif
 
-    override x.GetHashCode() = x.Namespace.GetHashCode() ^^^ className.GetHashCode()
+    override x.GetHashCode() =
+        match container with
+        // include the declaring type so same-named nested types under different parents do not collide
+        | TypeContainer.Type declaringType -> (declaringType.GetHashCode() * 31) ^^^ className.GetHashCode()
+        | _ -> (match x.Namespace with null -> 0 | nsp -> nsp.GetHashCode()) ^^^ className.GetHashCode()
     override this.Equals(that: obj) = Object.ReferenceEquals(this, that)
     override this.Equals(that: Type) = Object.ReferenceEquals(this, that)
 
@@ -1744,17 +1809,17 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
 
     // Count the members declared since the indicated position in the members list.  This allows the target model to observe
     // incremental additions made to the source model
-    member __.CountMembersFromCursor(idx: int) = evalMembers(); members.Count - idx
+    member __.CountMembersFromCursor(idx: int) = lock realizationLock (fun () -> evalMembersUnsafe(); members.Count - idx)
 
     // Fetch the members declared since the indicated position in the members list.  This allows the target model to observe
     // incremental additions made to the source model
-    member __.GetMembersFromCursor(idx: int) = evalMembers(); members.GetRange(idx, members.Count - idx).ToArray(), members.Count
+    member __.GetMembersFromCursor(idx: int) = lock realizationLock (fun () -> evalMembersUnsafe(); members.GetRange(idx, members.Count - idx).ToArray(), members.Count)
 
     // Fetch the interfaces declared since the indicated position in the interfaces list
-    member __.GetInterfaceImplsFromCursor(idx: int) = evalInterfaces(); interfaceImpls.GetRange(idx, interfaceImpls.Count - idx).ToArray(), interfaceImpls.Count
+    member __.GetInterfaceImplsFromCursor(idx: int) = lock realizationLock (fun () -> evalInterfacesUnsafe(); interfaceImpls.GetRange(idx, interfaceImpls.Count - idx).ToArray(), interfaceImpls.Count)
 
     // Fetch the method overrides declared since the indicated position in the list
-    member __.GetMethodOverridesFromCursor(idx: int) = evalMethodOverrides(); methodOverrides.GetRange(idx, methodOverrides.Count - idx).ToArray(), methodOverrides.Count
+    member __.GetMethodOverridesFromCursor(idx: int) = lock realizationLock (fun () -> evalMethodOverridesUnsafe(); methodOverrides.GetRange(idx, methodOverrides.Count - idx).ToArray(), methodOverrides.Count)
 
     // Fetch the method overrides
     member __.GetMethodOverrides() = getFreshMethodOverrides()
@@ -1834,6 +1899,12 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
     member __.DefineStaticParameters(parameters: ProvidedStaticParameter list, instantiationFunction: (string -> obj[] -> ProvidedTypeDefinition)) =
         if staticParamsDefined then failwithf "Static parameters have already been defined for this type. stacktrace = %A" Environment.StackTrace
         staticParamsDefined <- true
+        // Warn when all static parameters are optional. This can cause issues when the user provides
+        // values that exactly match the defaults (see https://github.com/fsprojects/FSharp.TypeProviders.SDK/issues/346).
+        if parameters.Length > 0 && parameters |> List.forall (fun p -> p.ParameterDefaultValue.IsSome) then
+            match !ProvidedTypeDefinition.Logger with
+            | Some logger -> logger (sprintf "WARNING: ProvidedTypeDefinition '%s' has all static parameters defined as optional. This can cause issues when all provided argument values match the defaults. Consider making at least one static parameter non-optional." className)
+            | None -> eprintfn "WARNING (TypeProviders SDK): ProvidedTypeDefinition '%s' has all static parameters defined as optional. This can cause issues when all provided argument values match the defaults. Consider making at least one static parameter non-optional." className
         staticParams      <- lazy parameters
         staticParamsApply <- Some instantiationFunction
 
@@ -1910,7 +1981,7 @@ and ProvidedTypeDefinition(isTgt: bool, container:TypeContainer, className: stri
         | :? ProvidedField as l -> l.PatchDeclaringType this
         | _ -> ()
 
-    static member Logger: (string -> unit) option ref = ref None
+    static member Logger: (string -> unit) option ref = loggerRef
 
 
 //====================================================================================================
@@ -2848,16 +2919,19 @@ module internal AssemblyReader =
 
     type ILMethodDefs(larr: Lazy<ILMethodDef[]>) =
 
-        let mutable lmap = null
-        let getmap() =
-            if isNull lmap then
-                lmap <- Dictionary()
-                for y in larr.Force() do
-                    let key = y.Name
-                    match lmap.TryGetValue key with
-                    | true, lmpak -> lmap.[key] <- Array.append [| y |] lmpak
-                    | false, _ -> lmap.[key] <- [| y |]
-            lmap
+        let lmap = lazy (
+            // Use ResizeArray during construction to avoid O(n^2) allocations when
+            // building per-name buckets for overloaded methods.
+            let tmp = Dictionary<string, ResizeArray<ILMethodDef>>()
+            for y in larr.Force() do
+                let key = y.Name
+                match tmp.TryGetValue key with
+                | true, ra -> ra.Add y
+                | false, _ -> tmp.[key] <- ResizeArray [y]
+            let m = Dictionary<string, ILMethodDef[]>(tmp.Count)
+            for kvp in tmp do m.[kvp.Key] <- kvp.Value.ToArray()
+            m)
+        let getmap() = lmap.Value
 
         member __.Entries = larr.Force()
         member __.FindByName nm =
@@ -2887,8 +2961,15 @@ module internal AssemblyReader =
         member x.IsRTSpecialName = (x.Attributes &&& EventAttributes.RTSpecialName) <> enum<_>(0)
         override x.ToString() = "event " + x.Name
 
-    type ILEventDefs =
-        abstract Entries: ILEventDef[]
+    type ILEventDefs(larr: Lazy<ILEventDef[]>) =
+        let lmap = lazy (
+            let d = Dictionary<string, ILEventDef>()
+            for e in larr.Force() do d.[e.Name] <- e
+            d)
+        member __.Entries = larr.Force()
+        member __.TryFindByName nm =
+            let scc, v = lmap.Value.TryGetValue(nm)
+            if scc then Some v else None
 
     [<NoComparison; NoEquality>]
     type ILPropertyDef =
@@ -2914,8 +2995,15 @@ module internal AssemblyReader =
         member x.IsRTSpecialName = x.Attributes &&& PropertyAttributes.RTSpecialName <> enum 0
         override x.ToString() = "property " + x.Name
 
-    type ILPropertyDefs =
-        abstract Entries: ILPropertyDef[]
+    type ILPropertyDefs(larr: Lazy<ILPropertyDef[]>) =
+        let lmap = lazy (
+            let d = Dictionary<string, ILPropertyDef>()
+            for p in larr.Force() do d.[p.Name] <- p
+            d)
+        member __.Entries = larr.Force()
+        member __.TryFindByName nm =
+            let scc, v = lmap.Value.TryGetValue(nm)
+            if scc then Some v else None
 
     [<NoComparison; NoEquality>]
     type ILFieldDef =
@@ -2931,6 +3019,9 @@ module internal AssemblyReader =
         member x.IsStatic = x.Attributes &&& FieldAttributes.Static <> enum 0
         member x.IsInitOnly = x.Attributes &&& FieldAttributes.InitOnly <> enum 0
         member x.IsLiteral = x.Attributes &&& FieldAttributes.Literal <> enum 0
+#if NET5_0_OR_GREATER
+        [<System.Obsolete(DiagnosticId = "SYSLIB0051")>]
+#endif
         member x.NotSerialized = x.Attributes &&& FieldAttributes.NotSerialized <> enum 0
         member x.IsSpecialName = x.Attributes &&& FieldAttributes.SpecialName <> enum 0
                  //let isStatic = (flags &&& 0x0010) <> 0
@@ -2944,8 +3035,15 @@ module internal AssemblyReader =
         override x.ToString() = "field " + x.Name
 
 
-    type ILFieldDefs =
-        abstract Entries: ILFieldDef[]
+    type ILFieldDefs(larr: Lazy<ILFieldDef[]>) =
+        let lmap = lazy (
+            let d = Dictionary<string, ILFieldDef>()
+            for f in larr.Force() do d.[f.Name] <- f
+            d)
+        member __.Entries = larr.Force()
+        member __.TryFindByName nm =
+            let scc, v = lmap.Value.TryGetValue(nm)
+            if scc then Some v else None
 
     type ILMethodImplDef =
         { Overrides: ILOverridesSpec
@@ -3035,6 +3133,9 @@ module internal AssemblyReader =
         member x.IsDelegate =  (match x.Kind with ILTypeDefKind.Delegate -> true | _ -> false)
         member x.IsAbstract= (x.Attributes &&& TypeAttributes.Abstract) <> enum 0
         member x.IsSealed= (x.Attributes &&& TypeAttributes.Sealed) <> enum 0
+#if NET5_0_OR_GREATER
+        [<System.Obsolete(DiagnosticId = "SYSLIB0051")>]
+#endif
         member x.IsSerializable= (x.Attributes &&& TypeAttributes.Serializable) <> enum 0
         member x.IsComInterop= (x.Attributes &&& TypeAttributes.Import) <> enum 0
         member x.IsSpecialName= (x.Attributes &&& TypeAttributes.SpecialName) <> enum 0
@@ -3065,14 +3166,12 @@ module internal AssemblyReader =
 
     and ILTypeDefs(larr: Lazy<(string uoption * string * Lazy<ILTypeDef>)[]>) =
 
-        let mutable lmap = null
-        let getmap() =
-            if isNull lmap then
-                lmap <- Dictionary()
-                for (nsp, nm, ltd) in larr.Force() do
-                    let key = nsp, nm
-                    lmap.[key] <- ltd
-            lmap
+        let lmap = lazy (
+            let m = Dictionary()
+            for (nsp, nm, ltd) in larr.Force() do
+                m.[(nsp, nm)] <- ltd
+            m)
+        let getmap() = lmap.Value
 
         member __.Entries =
             [| for (_, _, td) in larr.Force() -> td.Force() |]
@@ -3094,9 +3193,12 @@ module internal AssemblyReader =
         override x.ToString() = "nested fwd " + x.Name
 
     and ILNestedExportedTypesAndForwarders(larr:Lazy<ILNestedExportedType[]>) =
-        let lmap = lazy ((Map.empty, larr.Force()) ||> Array.fold (fun m x -> m.Add(x.Name, x)))
+        let lmap = lazy (
+            let m = Dictionary()
+            for x in larr.Force() do m.[x.Name] <- x
+            m)
         member __.Entries = larr.Force()
-        member __.TryFindByName nm = lmap.Force().TryFind nm
+        member __.TryFindByName nm = match lmap.Force().TryGetValue nm with true, v -> Some v | false, _ -> None
 
     and [<NoComparison; NoEquality>]
         ILExportedTypeOrForwarder =
@@ -3110,14 +3212,12 @@ module internal AssemblyReader =
         override x.ToString() = "fwd " + x.Name
 
     and ILExportedTypesAndForwarders(larr:Lazy<ILExportedTypeOrForwarder[]>) =
-        let mutable lmap = null
-        let getmap() =
-            if isNull lmap then
-                lmap <- Dictionary()
-                for ltd in larr.Force() do
-                    let key = ltd.Namespace, ltd.Name
-                    lmap.[key] <- ltd
-            lmap
+        let lmap = lazy (
+            let m = Dictionary()
+            for ltd in larr.Force() do
+                m.[(ltd.Namespace, ltd.Name)] <- ltd
+            m)
+        let getmap() = lmap.Value
         member __.Entries = larr.Force()
         member __.TryFindByName (nsp, nm) = match getmap().TryGetValue ((nsp, nm)) with true, v -> Some v | false, _ -> None
 
@@ -4547,34 +4647,25 @@ module internal AssemblyReader =
 
         let mkCacheInt32 lowMem _infile _nm _sz  =
             if lowMem then (fun f x -> f x) else
-            let cache = ref null
+            let cache = ConcurrentDictionary<int32, _>()
             fun f (idx:int32) ->
-                let cache =
-                    match !cache with
-                    | null -> cache :=  new Dictionary<int32, _>(11)
-                    | _ -> ()
-                    !cache
-                let mutable res = Unchecked.defaultof<_>
-                let ok = cache.TryGetValue(idx, &res)
-                if ok then
-                    res
-                else
-                    let res = f idx
-                    cache.[idx] <- res;
-                    res
+                match cache.TryGetValue idx with
+                | true, v -> v
+                | false, _ ->
+                    let v = f idx
+                    cache.TryAdd(idx, v) |> ignore
+                    cache.[idx]
 
         let mkCacheGeneric lowMem _inbase _nm _sz  =
             if lowMem then (fun f x -> f x) else
-            let cache = ref null
+            let cache = ConcurrentDictionary<'T, _>()
             fun f (idx :'T) ->
-                let cache =
-                    match !cache with
-                    | null -> cache := new Dictionary<_, _>(11 (* sz:int *) )
-                    | _ -> ()
-                    !cache
                 match cache.TryGetValue idx with
-                | true, cached -> cached
-                | false, _ -> let res = f idx in cache.[idx] <- res; res
+                | true, v -> v
+                | false, _ ->
+                    let v = f idx
+                    cache.TryAdd(idx, v) |> ignore
+                    cache.[idx]
 
         let seekFindRow numRows rowChooser =
             let mutable i = 1
@@ -4663,14 +4754,14 @@ module internal AssemblyReader =
             let td = ltd.Force()
             (td.Name, ltd)
 
-        let emptyILEvents = { new ILEventDefs with member __.Entries = [| |] }
-        let emptyILProperties = { new ILPropertyDefs with member __.Entries = [| |] }
+        let emptyILEvents = ILEventDefs(lazy [| |])
+        let emptyILProperties = ILPropertyDefs(lazy [| |])
         let emptyILTypeDefs = ILTypeDefs (lazy [| |])
         let emptyILCustomAttrs =  { new ILCustomAttrs with member __.Entries = [| |] }
         let mkILCustomAttrs x = { new ILCustomAttrs with member __.Entries = x }
         let emptyILMethodImpls = { new ILMethodImplDefs with member __.Entries = [| |] }
         let emptyILMethods = ILMethodDefs (lazy [| |])
-        let emptyILFields = { new ILFieldDefs with member __.Entries = [| |] }
+        let emptyILFields = ILFieldDefs(lazy [| |])
 
         let mkILTy boxed tspec =
             match boxed with
@@ -5742,10 +5833,7 @@ module internal AssemblyReader =
                    Token = idx }
 
             and seekReadFields (numtypars, hasLayout) fidx1 fidx2 =
-                { new ILFieldDefs with
-                   member __.Entries =
-                       [| for i = fidx1 to fidx2 - 1 do
-                           yield seekReadField (numtypars, hasLayout) i |] }
+                ILFieldDefs(lazy [| for i = fidx1 to fidx2 - 1 do yield seekReadField (numtypars, hasLayout) i |])
 
             and seekReadMethods numtypars midx1 midx2 =
                 ILMethodDefs
@@ -6071,8 +6159,8 @@ module internal AssemblyReader =
                  Token = idx}
 
             and seekReadEvents numtypars tidx =
-               { new ILEventDefs with
-                    member __.Entries =
+               let entries =
+                   lazy (
                        match seekReadOptionalIndexedRow (getNumRows ILTableNames.EventMap, (fun i -> i, seekReadEventMapRow i), (fun (_, row) -> fst row), compare tidx, false, (fun (i, row) -> (i, snd row))) with
                        | None -> [| |]
                        | Some (rowNum, beginEventIdx) ->
@@ -6082,9 +6170,9 @@ module internal AssemblyReader =
                                else
                                    let (_, endEventIdx) = seekReadEventMapRow (rowNum + 1)
                                    endEventIdx
-
                            [| for i in beginEventIdx .. endEventIdx - 1 do
-                               yield seekReadEvent numtypars i |] }
+                               yield seekReadEvent numtypars i |])
+               ILEventDefs(entries)
 
             and seekReadProperty numtypars idx =
                let (flags, nameIdx, typIdx) = seekReadPropertyRow idx
@@ -6110,8 +6198,8 @@ module internal AssemblyReader =
                  Token = idx }
 
             and seekReadProperties numtypars tidx =
-               { new ILPropertyDefs with
-                  member __.Entries =
+               let entries =
+                   lazy (
                        match seekReadOptionalIndexedRow (getNumRows ILTableNames.PropertyMap, (fun i -> i, seekReadPropertyMapRow i), (fun (_, row) -> fst row), compare tidx, false, (fun (i, row) -> (i, snd row))) with
                        | None -> [| |]
                        | Some (rowNum, beginPropIdx) ->
@@ -6122,7 +6210,8 @@ module internal AssemblyReader =
                                    let (_, endPropIdx) = seekReadPropertyMapRow (rowNum + 1)
                                    endPropIdx
                            [| for i in beginPropIdx .. endPropIdx - 1 do
-                                 yield seekReadProperty numtypars i |] }
+                                 yield seekReadProperty numtypars i |])
+               ILPropertyDefs(entries)
 
 
             and seekReadCustomAttrs idx =
@@ -6404,7 +6493,26 @@ module internal AssemblyReader =
             | null     -> [| et_STRING  |]// yes, the 0xe prefix is used when passing a "null" to a property or argument of type "object" here
             | :? single   -> [| et_R4 |]
             | :? double   -> [| et_R8 |]
-            | :? (obj[])   -> failwith "TODO: can't yet emit arrays in attrs" // [| yield et_SZARRAY; yield! encodeCustomAttrElemType elemTy |]
+            | :? (obj[]) as arr ->
+                // Infer element type from the runtime array element type
+                let elemTy = arr.GetType().GetElementType()
+                let elemTypeCode =
+                    if elemTy = typeof<string> then [| et_STRING |]
+                    elif elemTy = typeof<bool> then [| et_BOOLEAN |]
+                    elif elemTy = typeof<char> then [| et_CHAR |]
+                    elif elemTy = typeof<sbyte> then [| et_I1 |]
+                    elif elemTy = typeof<int16> then [| et_I2 |]
+                    elif elemTy = typeof<int32> then [| et_I4 |]
+                    elif elemTy = typeof<int64> then [| et_I8 |]
+                    elif elemTy = typeof<byte> then [| et_U1 |]
+                    elif elemTy = typeof<uint16> then [| et_U2 |]
+                    elif elemTy = typeof<uint32> then [| et_U4 |]
+                    elif elemTy = typeof<uint64> then [| et_U8 |]
+                    elif elemTy = typeof<single> then [| et_R4 |]
+                    elif elemTy = typeof<double> then [| et_R8 |]
+                    elif elemTy = typeof<obj> then [| 0x51uy |] // OBJECT
+                    else failwithf "encodeCustomAttrElemTypeForObject: unsupported array element type %O" elemTy
+                [| yield et_SZARRAY; yield! elemTypeCode |]
             | _   -> failwith "unexpected value in custom attribute"
 
         /// Given a custom attribute element, encode it to a binary representation according to the rules in Ecma 335 Partition II.
@@ -6652,7 +6760,7 @@ module internal AssemblyReader =
                 let s, sigptr = sigptr_get_string len bytes sigptr
                 Some(s), sigptr
 
-        let decodeILCustomAttribData ilg (ca: ILCustomAttribute) =
+        let decodeILCustomAttribData ilg (resolveEnumUnderlyingILType: ILType -> ILType) (resolveILType: ILType -> Type) (ca: ILCustomAttribute) =
             let bytes = ca.Data
             let sigptr = 0
             let bb0, sigptr = sigptr_get_byte bytes sigptr
@@ -6705,12 +6813,13 @@ module internal AssemblyReader =
                 | ILType.Boxed tspec when tspec.Namespace = USome "System" && tspec.Name = "Type" ->
                     let nOpt, sigptr = sigptr_get_serstring_possibly_null bytes sigptr
                     match nOpt with
-                    | None -> (argty, box null) , sigptr // TODO: read System.Type attrs
+                    | None -> (argty, box null), sigptr
                     | Some n ->
                     try
                         let parser = ILTypeSigParser(n)
-                        parser.ParseType() |> ignore
-                        (argty, box null) , sigptr // TODO: read System.Type attributes
+                        let ilty = parser.ParseType()
+                        let resolvedType = try resolveILType ilty with _ -> null
+                        (argty, box resolvedType), sigptr
                     with e ->
                         failwithf "decodeILCustomAttribData: error parsing type in custom attribute blob: %s" e.Message
                 | ILType.Boxed tspec when tspec.Namespace = USome "System" && tspec.Name = "Object" ->
@@ -6730,9 +6839,10 @@ module internal AssemblyReader =
                     let elems, sigptr = parseElems [] n sigptr
                     let elems = elems |> List.map snd |> List.toArray
                     (argty, box elems), sigptr
-                | ILType.Value _ ->  (* assume it is an enumeration *)
-                    let n, sigptr = sigptr_get_i32 bytes sigptr
-                    (argty, box n), sigptr
+                | ILType.Value _ ->  (* it is an enumeration - read using the correct underlying type *)
+                    let underlyingTy = resolveEnumUnderlyingILType argty
+                    let (_, v), sigptr = parseVal underlyingTy sigptr
+                    (argty, v), sigptr
                 | _ ->  failwith "decodeILCustomAttribData: attribute data involves an enum or System.Type value"
 
             let rec parseFixed argtys sigptr =
@@ -6948,6 +7058,7 @@ namespace ProviderImplementation.ProvidedTypes
 
     open System
     open System.IO
+    open System.Collections.Concurrent
     open System.Collections.Generic
     open System.Reflection
     open ProviderImplementation.ProvidedTypes.AssemblyReader
@@ -6960,14 +7071,10 @@ namespace ProviderImplementation.ProvidedTypes
         // Unique wrapped type definition objects must be translated to unique wrapper objects, based
         // on object identity.
         type TxTable<'T2>() =
-            let tab = Dictionary<int, 'T2>()
+            let tab = ConcurrentDictionary<int, Lazy<'T2>>()
             member __.Get inp f =
-                match tab.TryGetValue inp with
-                | true, tabVal -> tabVal
-                | false, _ ->
-                    let res = f()
-                    tab.[inp] <- res
-                    res
+                let lazyVal = tab.GetOrAdd(inp, fun _ -> lazy (f()))
+                lazyVal.Value
 
             member __.ContainsKey inp = tab.ContainsKey inp
 
@@ -7373,10 +7480,11 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetConstructors bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Methods.Entries
-                |> Array.filter (fun md -> md.Name = ".ctor" || md.Name = ".cctor")
-                |> Array.map (gtd.MakeConstructorInfo this)
-                |> Array.filter (canBindConstructor bindingFlags)
+                let arr =
+                    gtd.Metadata.Methods.Entries
+                    |> Array.filter (fun md -> md.Name = ".ctor" || md.Name = ".cctor")
+                    |> Array.map (gtd.MakeConstructorInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindConstructor bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetConstructors(bindingFlags)
                 |> Array.map (ConstructorSymbol.Make typeBuilder this)
@@ -7385,10 +7493,11 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetMethods bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Methods.Entries
-                |> Array.filter (fun md -> md.Name <> ".ctor" && md.Name <> ".cctor")
-                |> Array.map (gtd.MakeMethodInfo this)
-                |> Array.filter (canBindMethod bindingFlags)
+                let arr =
+                    gtd.Metadata.Methods.Entries
+                    |> Array.filter (fun md -> md.Name <> ".ctor" && md.Name <> ".cctor")
+                    |> Array.map (gtd.MakeMethodInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindMethod bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetMethods(bindingFlags)
                 |> Array.map (MethodSymbol.Make typeBuilder this)
@@ -7397,9 +7506,8 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetFields bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Fields.Entries
-                |> Array.map (gtd.MakeFieldInfo this)
-                |> Array.filter (canBindField bindingFlags)
+                let arr = gtd.Metadata.Fields.Entries |> Array.map (gtd.MakeFieldInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindField bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetFields(bindingFlags)
                 |> Array.map (FieldSymbol.Make typeBuilder this)
@@ -7408,9 +7516,8 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetProperties bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Properties.Entries
-                |> Array.map (gtd.MakePropertyInfo this)
-                |> Array.filter (canBindProperty bindingFlags)
+                let arr = gtd.Metadata.Properties.Entries |> Array.map (gtd.MakePropertyInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindProperty bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetProperties(bindingFlags)
                 |> Array.map (PropertySymbol.Make typeBuilder this)
@@ -7419,9 +7526,8 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetEvents bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Events.Entries
-                |> Array.map (gtd.MakeEventInfo this)
-                |> Array.filter (canBindEvent bindingFlags)
+                let arr = gtd.Metadata.Events.Entries |> Array.map (gtd.MakeEventInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindEvent bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetEvents(bindingFlags)
                 |> Array.map (EventSymbol.Make typeBuilder this)
@@ -7430,9 +7536,8 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetNestedTypes bindingFlags =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.NestedTypes.Entries
-                |> Array.map (gtd.MakeNestedTypeInfo this)
-                |> Array.filter (canBindNestedType bindingFlags)
+                let arr = gtd.Metadata.NestedTypes.Entries |> Array.map (gtd.MakeNestedTypeInfo this)
+                if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindNestedType bindingFlags)
             | TypeSymbolKind.OtherGeneric gtd ->
                 gtd.GetNestedTypes(bindingFlags)
             | _ -> notRequired this "GetNestedTypes" this.Name
@@ -7467,7 +7572,7 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetField(name, bindingFlags) =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Fields.Entries |> Array.tryFind (fun md -> md.Name = name)
+                gtd.Metadata.Fields.TryFindByName(name)
                 |> Option.map (gtd.MakeFieldInfo this)
                 |> Option.toObj
             | TypeSymbolKind.OtherGeneric gtd ->
@@ -7481,8 +7586,7 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetPropertyImpl(name, bindingFlags, _binder, _returnType, _types, _modifiers) =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Properties.Entries
-                |> Array.tryFind (fun md -> md.Name = name)
+                gtd.Metadata.Properties.TryFindByName(name)
                 |> Option.map (gtd.MakePropertyInfo this)
                 |> Option.toObj
             | TypeSymbolKind.OtherGeneric gtd ->
@@ -7496,8 +7600,7 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetEvent(name, bindingFlags) =
             match kind with
             | TypeSymbolKind.TargetGeneric gtd ->
-                gtd.Metadata.Events.Entries
-                |> Array.tryFind (fun md -> md.Name = name)
+                gtd.Metadata.Events.TryFindByName(name)
                 |> Option.map (gtd.MakeEventInfo this)
                 |> Option.toObj
             | TypeSymbolKind.OtherGeneric gtd ->
@@ -7507,7 +7610,10 @@ namespace ProviderImplementation.ProvidedTypes
                 |> Option.toObj
             | _ -> notRequired this "GetEvent" this.Name
 
-        override this.GetNestedType(_name, _bindingFlags) = notRequired this "GetNestedType" this.Name
+        override this.GetNestedType(name, bindingFlags) =
+            match kind with
+            | TypeSymbolKind.OtherGeneric gtd -> gtd.GetNestedType(name, bindingFlags)
+            | _ -> notRequired this "GetNestedType" this.Name
 
         override this.AssemblyQualifiedName = "[" + this.Assembly.FullName + "]" + this.FullName
 
@@ -7634,7 +7740,26 @@ namespace ProviderImplementation.ProvidedTypes
             CustomAttributeTypedArgument(txILType ([| |], [| |]) ty, v)
 
         and txCustomAttributesDatum (inp: ILCustomAttribute) =
-             let args, namedArgs = decodeILCustomAttribData ilGlobals inp
+             let resolveEnumUnderlyingILType (ty: ILType) =
+                 match ty with
+                 | ILType.Value _ ->
+                     try
+                         let resolvedType = txILType ([| |], [| |]) ty
+                         if resolvedType.IsEnum then
+                             match Enum.GetUnderlyingType(resolvedType).FullName with
+                             | "System.SByte"  -> ilGlobals.typ_SByte
+                             | "System.Byte"   -> ilGlobals.typ_Byte
+                             | "System.Int16"  -> ilGlobals.typ_Int16
+                             | "System.UInt16" -> ilGlobals.typ_UInt16
+                             | "System.Int32"  -> ilGlobals.typ_Int32
+                             | "System.UInt32" -> ilGlobals.typ_UInt32
+                             | "System.Int64"  -> ilGlobals.typ_Int64
+                             | "System.UInt64" -> ilGlobals.typ_UInt64
+                             | _ -> ilGlobals.typ_Int32
+                         else ilGlobals.typ_Int32
+                     with _ -> ilGlobals.typ_Int32
+                 | _ -> ilGlobals.typ_Int32
+             let args, namedArgs = decodeILCustomAttribData ilGlobals resolveEnumUnderlyingILType (txILType ([| |], [| |])) inp
              { new CustomAttributeData () with
                 member __.Constructor =  txILConstructorRef inp.Method.MethodRef
                 member __.ConstructorArguments = [| for arg in args -> txCustomAttributesArg arg |] :> IList<_>
@@ -7662,6 +7787,7 @@ namespace ProviderImplementation.ProvidedTypes
         /// Makes a method definition read from a binary available as a ConstructorInfo. Not all methods are implemented.
         and txILConstructorDef (declTy: Type) (inp: ILMethodDef) =
             let gps = if declTy.IsGenericType then declTy.GetGenericArguments() else [| |]
+            let parametersCache = lazy (inp.Parameters |> Array.map (txILParameter (gps, [| |])))
             { new ConstructorInfo() with
 
                 override __.Name = inp.Name
@@ -7669,7 +7795,7 @@ namespace ProviderImplementation.ProvidedTypes
                 override __.MemberType = MemberTypes.Constructor
                 override __.DeclaringType = declTy
 
-                override __.GetParameters() = inp.Parameters |> Array.map (txILParameter (gps, [| |]))
+                override __.GetParameters() = parametersCache.Value
                 override __.GetCustomAttributesData() = inp.CustomAttrs |> txCustomAttributesData
                 override __.MetadataToken = inp.Token
 
@@ -7696,13 +7822,14 @@ namespace ProviderImplementation.ProvidedTypes
             let gps = if declTy.IsGenericType then declTy.GetGenericArguments() else [| |]
             let rec gps2 = inp.GenericParams |> Array.mapi (fun i gp -> txILGenericParam (fun () -> gps, gps2) (i + gps.Length) gp)
             let mutable returnTypeFixCache = None
+            let parametersCache = lazy (inp.Parameters |> Array.map (txILParameter (gps, gps2)))
             { new MethodInfo() with
 
                 override __.Name = inp.Name
                 override __.DeclaringType = declTy
                 override __.MemberType = MemberTypes.Method
                 override __.Attributes = inp.Attributes
-                override __.GetParameters() = inp.Parameters |> Array.map (txILParameter (gps, gps2))
+                override __.GetParameters() = parametersCache.Value
                 override __.CallingConvention = if inp.IsStatic then CallingConventions.Standard else CallingConventions.HasThis ||| CallingConventions.Standard
 
                 override __.ReturnType =
@@ -7755,6 +7882,8 @@ namespace ProviderImplementation.ProvidedTypes
         /// Makes a property definition read from a binary available as a PropertyInfo. Not all methods are implemented.
         and txILPropertyDef (declTy: Type) (inp: ILPropertyDef) =
             let gps = if declTy.IsGenericType then declTy.GetGenericArguments() else [| |]
+            let propertyTypeCache = lazy (inp.PropertyType |> txILType (gps, [| |]))
+            let indexParametersCache = lazy (inp.IndexParameters |> Array.map (txILParameter (gps, [| |])))
             { new PropertyInfo() with
 
                 override __.Name = inp.Name
@@ -7762,10 +7891,10 @@ namespace ProviderImplementation.ProvidedTypes
                 override __.MemberType = MemberTypes.Property
                 override __.DeclaringType = declTy
 
-                override __.PropertyType = inp.PropertyType |> txILType (gps, [| |])
+                override __.PropertyType = propertyTypeCache.Value
                 override __.GetGetMethod(_nonPublic) = inp.GetMethod |> Option.map (txILMethodRef declTy) |> Option.toObj
                 override __.GetSetMethod(_nonPublic) = inp.SetMethod |> Option.map (txILMethodRef declTy) |> Option.toObj
-                override __.GetIndexParameters() = inp.IndexParameters |> Array.map (txILParameter (gps, [| |]))
+                override __.GetIndexParameters() = indexParametersCache.Value
                 override __.CanRead = inp.GetMethod.IsSome
                 override __.CanWrite = inp.SetMethod.IsSome
                 override __.GetCustomAttributesData() = inp.CustomAttrs |> txCustomAttributesData
@@ -7791,6 +7920,7 @@ namespace ProviderImplementation.ProvidedTypes
         /// Make an event definition read from a binary available as an EventInfo. Not all methods are implemented.
         and txILEventDef (declTy: Type) (inp: ILEventDef) =
             let gps = if declTy.IsGenericType then declTy.GetGenericArguments() else [| |]
+            let eventHandlerTypeCache = lazy (inp.EventHandlerType |> txILType (gps, [| |]))
             { new EventInfo() with
 
                 override __.Name = inp.Name
@@ -7798,7 +7928,7 @@ namespace ProviderImplementation.ProvidedTypes
                 override __.MemberType = MemberTypes.Event
                 override __.DeclaringType = declTy
 
-                override __.EventHandlerType = inp.EventHandlerType |> txILType (gps, [| |])
+                override __.EventHandlerType = eventHandlerTypeCache.Value
                 override __.GetAddMethod(_nonPublic) = inp.AddMethod |> txILMethodRef declTy
                 override __.GetRemoveMethod(_nonPublic) = inp.RemoveMethod |> txILMethodRef declTy
                 override __.GetCustomAttributesData() = inp.CustomAttrs |> txCustomAttributesData
@@ -7822,6 +7952,7 @@ namespace ProviderImplementation.ProvidedTypes
         /// Makes a field definition read from a binary available as a FieldInfo. Not all methods are implemented.
         and txILFieldDef (declTy: Type) (inp: ILFieldDef) =
             let gps = if declTy.IsGenericType then declTy.GetGenericArguments() else [| |]
+            let fieldTypeCache = lazy (inp.FieldType |> txILType (gps, [| |]))
             { new FieldInfo() with
 
                 override __.Name = inp.Name
@@ -7829,7 +7960,7 @@ namespace ProviderImplementation.ProvidedTypes
                 override __.MemberType = MemberTypes.Field
                 override __.DeclaringType = declTy
 
-                override __.FieldType = inp.FieldType |> txILType (gps, [| |])
+                override __.FieldType = fieldTypeCache.Value
                 override __.GetRawConstantValue() = match inp.LiteralValue with None -> null | Some v -> v
                 override __.GetCustomAttributesData() = inp.CustomAttrs |> txCustomAttributesData
                 override __.MetadataToken = inp.Token
@@ -7914,6 +8045,48 @@ namespace ProviderImplementation.ProvidedTypes
 
         let isNested = declTyOpt.IsSome
 
+        // Cache member wrapper arrays so wrapper objects are created once per type instance.
+        // GetXxx(bindingFlags) can be called many times during compilation; the bindingFlags
+        // filter is cheap and applied on the fly, while the potentially-expensive wrapper
+        // construction is amortised across all calls.
+        let ctorDefs    = lazy (inp.Methods.Entries |> Array.filter (fun x -> x.Name = ".ctor" || x.Name = ".cctor") |> Array.map (txILConstructorDef this))
+        let methDefs    = lazy (inp.Methods.Entries |> Array.filter (fun x -> x.Name <> ".ctor" && x.Name <> ".cctor") |> Array.map (txILMethodDef this))
+        let fieldDefs   = lazy (inp.Fields.Entries   |> Array.map (txILFieldDef this))
+        let eventDefs   = lazy (inp.Events.Entries   |> Array.map (txILEventDef this))
+        let propDefs    = lazy (inp.Properties.Entries |> Array.map (txILPropertyDef this))
+        let nestedDefs  = lazy (inp.NestedTypes.Entries |> Array.map (asm.TxILTypeDef (Some (this :> Type))))
+
+        // O(1) name-lookup dicts for GetField/GetPropertyImpl/GetEvent
+        let fieldDefsMap =
+            lazy (let d = Dictionary<string,FieldInfo>()
+                  for f in fieldDefs.Force() do d.[f.Name] <- f
+                  d)
+        let propDefsMap =
+            lazy (let d = Dictionary<string,PropertyInfo>()
+                  for p in propDefs.Force() do d.[p.Name] <- p
+                  d)
+        let eventDefsMap =
+            lazy (let d = Dictionary<string,EventInfo>()
+                  for e in eventDefs.Force() do d.[e.Name] <- e
+                  d)
+
+        // Cache derived properties that are computed from immutable input data.
+        // The F# compiler may call FullName, BaseType and GetInterfaces() many times per type
+        // during type-checking; caching avoids repeated string allocations and type-resolution work.
+        let fullName =
+            lazy (
+                match declTyOpt with
+                | None ->
+                    match inp.Namespace with
+                    | UNone -> inp.Name
+                    | USome nsp -> nsp + "." + inp.Name
+                | Some declTy ->
+                    declTy.FullName + "+" + inp.Name)
+
+        let baseType = lazy (inp.Extends |> Option.map (txILType (gps, [| |])) |> Option.toObj)
+
+        let interfaces = lazy (inp.Implements |> Array.map (txILType (gps, [| |])))
+
         do this.typeImpl <- this
         override __.Name = inp.Name
         override __.Assembly = (asm :> Assembly)
@@ -7921,50 +8094,35 @@ namespace ProviderImplementation.ProvidedTypes
         override __.MemberType = if isNested then MemberTypes.NestedType else MemberTypes.TypeInfo
         override __.MetadataToken = inp.Token
 
-        override __.FullName =
-            match declTyOpt with
-            | None ->
-                match inp.Namespace with
-                | UNone -> inp.Name
-                | USome nsp -> nsp + "." + inp.Name
-            | Some declTy ->
-                declTy.FullName + "+" + inp.Name
+        override __.FullName = fullName.Value
 
         override __.Namespace = inp.Namespace |> StructOption.toObj
-        override __.BaseType = inp.Extends |> Option.map (txILType (gps, [| |])) |> Option.toObj
-        override __.GetInterfaces() = inp.Implements |> Array.map (txILType (gps, [| |]))
+        override __.BaseType = baseType.Value
+        override __.GetInterfaces() = interfaces.Value
 
-        override this.GetConstructors(bindingFlags) =
-            inp.Methods.Entries
-            |> Array.filter (fun x -> x.Name = ".ctor" || x.Name = ".cctor")
-            |> Array.map (txILConstructorDef this)
-            |> Array.filter (canBindConstructor bindingFlags)
+        override __.GetConstructors(bindingFlags) =
+            let arr = ctorDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindConstructor bindingFlags)
 
-        override this.GetMethods(bindingFlags) =
-            inp.Methods.Entries
-            |> Array.filter (fun x -> x.Name <> ".ctor" && x.Name <> ".cctor")
-            |> Array.map (txILMethodDef this)
-            |> Array.filter (canBindMethod bindingFlags)
+        override __.GetMethods(bindingFlags) =
+            let arr = methDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindMethod bindingFlags)
 
-        override this.GetFields(bindingFlags) =
-            inp.Fields.Entries
-            |> Array.map (txILFieldDef this)
-            |> Array.filter (canBindField bindingFlags)
+        override __.GetFields(bindingFlags) =
+            let arr = fieldDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindField bindingFlags)
 
-        override this.GetEvents(bindingFlags) =
-            inp.Events.Entries
-            |> Array.map (txILEventDef this)
-            |> Array.filter (canBindEvent bindingFlags)
+        override __.GetEvents(bindingFlags) =
+            let arr = eventDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindEvent bindingFlags)
 
-        override this.GetProperties(bindingFlags) =
-            inp.Properties.Entries
-            |> Array.map (txILPropertyDef this)
-            |> Array.filter (canBindProperty bindingFlags)
+        override __.GetProperties(bindingFlags) =
+            let arr = propDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindProperty bindingFlags)
 
-        override this.GetNestedTypes(bindingFlags) =
-            inp.NestedTypes.Entries
-            |> Array.map (asm.TxILTypeDef (Some (this :> Type)))
-            |> Array.filter (canBindNestedType bindingFlags)
+        override __.GetNestedTypes(bindingFlags) =
+            let arr = nestedDefs.Force()
+            if isVisibilityBindAll bindingFlags then arr else arr |> Array.filter (canBindNestedType bindingFlags)
 
         override this.GetConstructorImpl(_bindingFlags, _binder, _callConvention, types, _modifiers)          =
             let md =
@@ -7987,19 +8145,13 @@ namespace ProviderImplementation.ProvidedTypes
             md |> Option.map (txILMethodDef this) |> Option.toObj
 
         override this.GetField(name, _bindingFlags) =
-            inp.Fields.Entries
-            |> Array.tryPick (fun p -> if p.Name = name then Some (txILFieldDef this p) else None)
-            |> Option.toObj
+            let scc, f = fieldDefsMap.Value.TryGetValue(name) in if scc then f else null
 
         override this.GetPropertyImpl(name, _bindingFlags, _binder, _returnType, _types, _modifiers) =
-            inp.Properties.Entries
-            |> Array.tryPick (fun p -> if p.Name = name then Some (txILPropertyDef this p) else None)
-            |> Option.toObj
+            let scc, p = propDefsMap.Value.TryGetValue(name) in if scc then p else null
 
         override this.GetEvent(name, _bindingFlags) =
-            inp.Events.Entries
-            |> Array.tryPick (fun ev -> if ev.Name = name then Some (txILEventDef this ev) else None)
-            |> Option.toObj
+            let scc, e = eventDefsMap.Value.TryGetValue(name) in if scc then e else null
 
         override this.GetNestedType(name, _bindingFlags) =
             inp.NestedTypes.TryFindByName(UNone, name) |> Option.map (asm.TxILTypeDef (Some (this :> Type))) |> Option.toObj
@@ -8035,7 +8187,12 @@ namespace ProviderImplementation.ProvidedTypes
 
         override __.GetEnumUnderlyingType() =
             if this.IsEnum then
-                txILType ([| |], [| |]) ilGlobals.typ_Int32 // TODO: in theory the assumption of "Int32" is not accurate for all enums, however in practice .NET only uses enums with backing field Int32
+                // Read the underlying type from the special "value__" field that the compiler emits for every enum.
+                // This correctly handles non-Int32 backing types (byte, int16, int64, etc.).
+                let valueField = inp.Fields.TryFindByName("value__")
+                match valueField with
+                | Some f -> txILType ([| |], [| |]) f.FieldType
+                | None -> txILType ([| |], [| |]) ilGlobals.typ_Int32
             else failwithf "not enum type %O" this
 
         override __.IsArrayImpl() = false
@@ -8072,7 +8229,13 @@ namespace ProviderImplementation.ProvidedTypes
         override this.GetCustomAttributes(_inherited) = notRequired this "GetCustomAttributes" inp.Name
         override this.GetCustomAttributes(_attributeType, _inherited) = notRequired this "GetCustomAttributes" inp.Name
         override this.IsDefined(_attributeType, _inherited) = notRequired this "IsDefined" inp.Name
-        override this.GetInterface(_name, _ignoreCase) = notRequired this "GetInterface" inp.Name
+        override this.GetInterface(name, ignoreCase) =
+            let sc = if ignoreCase then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+            this.GetInterfaces()
+            |> Array.tryFind (fun t ->
+                if name.Contains(".") then String.Equals(t.FullName, name, sc)
+                else String.Equals(t.Name, name, sc))
+            |> Option.toObj
         override this.GetElementType() = notRequired this "GetElementType" inp.Name
         override this.InvokeMember(_name, _invokeAttr, _binder, _target, _args, _modifiers, _culture, _namedParameters) = notRequired this "InvokeMember" inp.Name
 
@@ -8636,6 +8799,13 @@ namespace ProviderImplementation.ProvidedTypes
             // therefore, we can perform inlining to translate this to a form that can be compiled
             | Let(v, vexpr, bexpr) when v.Type.IsByRef -> transLetOfByref v vexpr bexpr
 
+            // Promote mutable variables captured by closures to ref types.
+            // When a 'let mutable v = ...' variable is captured inside a lambda, mutations inside
+            // the lambda would not be visible outside (closures capture by value in generated assemblies).
+            // We rewrite 'let mutable v = e in body' to 'let v = ref e in body[v := !v_ref; v <- e := v_ref := e]'
+            | Let(v, vexpr, bexpr) when v.IsMutable && isCapturedByLambda v bexpr ->
+                promoteMutableToRef v (simplifyExpr vexpr) bexpr
+
             // Eliminate recursive let bindings (which are unsupported by the type provider API) to regular let bindings
             | LetRecursive(bindings, expr) -> simplifyLetRec bindings expr
 
@@ -8741,6 +8911,48 @@ namespace ProviderImplementation.ProvidedTypes
             | _ ->
                 failwithf "Unexpected byref binding: %A = %A. Please report this bug to https://github.com/fsprojects/FSharp.TypeProviders.SDK/issues" v vexpr
 
+        // Checks if the given mutable variable is captured (as a free variable) by any lambda within expr.
+        and isCapturedByLambda (v: Var) (expr: Expr) =
+            match expr with
+            | ShapeLambdaUnchecked(param, body) when param <> v ->
+                body.GetFreeVars() |> Seq.exists ((=) v)
+            | ShapeLambdaUnchecked _ -> false
+            | ShapeCombinationUnchecked(_, args) ->
+                args |> List.exists (isCapturedByLambda v)
+            | ShapeVarUnchecked _ -> false
+
+        // Rewrites 'let mutable v = initExpr in body' to use a ref cell, so that closures
+        // that capture v see mutations correctly.  This mirrors how F# compilers handle mutable
+        // variables captured by closures, and allows the TPSDK quotation translator to emit
+        // correct IL for generated type providers.
+        and promoteMutableToRef (v: Var) (initExpr: Expr) (body: Expr) =
+            let refType = ProvidedTypeBuilder.MakeGenericType(typedefof<_ ref>, [v.Type])
+            let vRef = Var(v.Name, refType)
+
+            let refMethod =    match <@ ref 1 @>        with Call(None, r, [_]) -> r | _ -> failwith "Extracting MethodInfo from <@ ref 1 @> failed"
+            let derefMethod =  match <@ !(ref 1) @>     with Call(None, m, [_]) -> m | _ -> failwith "Extracting MethodInfo from <@ !(ref 1) @> failed"
+            let setRefMethod = match <@ (ref 1) := 2 @> with Call(None, m, [_;_]) -> m | _ -> failwith "Extracting MethodInfo from <@ (ref 1) := 2 @> failed"
+
+            let refMethodInst    = ProvidedTypeBuilder.MakeGenericMethod(refMethod.GetGenericMethodDefinition(),    [v.Type])
+            let derefMethodInst  = ProvidedTypeBuilder.MakeGenericMethod(derefMethod.GetGenericMethodDefinition(),  [v.Type])
+            let setRefMethodInst = ProvidedTypeBuilder.MakeGenericMethod(setRefMethod.GetGenericMethodDefinition(), [v.Type])
+
+            let initRef  = Expr.CallUnchecked(refMethodInst, [initExpr])
+            let derefExpr = Expr.CallUnchecked(derefMethodInst, [Expr.Var vRef])
+            let setRef newVal = Expr.CallUnchecked(setRefMethodInst, [Expr.Var vRef; newVal])
+
+            // Rewrite uses of v in body: reads become !vRef, writes become vRef := e
+            let rec rewrite (expr: Expr) =
+                match expr with
+                | ShapeVarUnchecked v2 when v2 = v -> derefExpr
+                | VarSet(v2, e) when v2 = v -> setRef (rewrite e)
+                | ShapeLambdaUnchecked(param, lambdaBody) -> Expr.Lambda(param, rewrite lambdaBody)
+                | ShapeCombinationUnchecked(comb, args) -> RebuildShapeCombinationUnchecked(comb, List.map rewrite args)
+                | _ -> expr
+
+            Expr.LetUnchecked(vRef, initRef, rewrite body)
+            |> simplifyExpr
+
         and transValueArray (o: Array, ty: Type) =
             let elemTy = ty.GetElementType()
             let converter = getValueConverterForType elemTy
@@ -8817,12 +9029,13 @@ namespace ProviderImplementation.ProvidedTypes
                         RebuildShapeCombinationUnchecked(shape, exprs1)
             fun e -> f fallback e
 
-        let rightPipe = <@@ (|>) @@>
+        // Static and lazy: deserializing the quotation once per QuotationSimplifier (i.e. per member body) is costly
+        static let rightPipe = lazy <@@ (|>) @@>
         let inlineRightPipe expr =
             let rec loop expr = traverse loopCore expr
             and loopCore fallback orig =
                 match orig with
-                | SpecificCall rightPipe (None, _, [operand; applicable]) ->
+                | SpecificCall rightPipe.Value (None, _, [operand; applicable]) ->
                     let fixedOperand = loop operand
                     match loop applicable with
                     | Lambda(arg, body) ->
@@ -9066,12 +9279,25 @@ namespace ProviderImplementation.ProvidedTypes
                         ) |> ignore
             sourceAssemblies_
 
+        let getSourceAssembliesTable() = getSourceAssemblies() |> ignore; sourceAssembliesTable_
+
         /// When translating quotations, Expr.Var's are translated to new variable respecting reference equality.
-        let varTableFwd = Dictionary<Var, Var>()
-        let varTableBwd = Dictionary<Var, Var>()
+        // Weak tables: the host creates fresh variables for every call it translates, so the
+        // entries must be collectable once those variables are no longer referenced.
+        let varTableFwd = System.Runtime.CompilerServices.ConditionalWeakTable<Var, Var>()
+        let varTableBwd = System.Runtime.CompilerServices.ConditionalWeakTable<Var, Var>()
         let assemblyTableFwd = Dictionary<Assembly, Assembly>()
         let typeTableFwd = Dictionary<Type, Type>()
         let typeTableBwd = Dictionary<Type, Type>()
+
+        // Guards the translation tables above (type, var, and assembly). The F# compiler may
+        // translate types on several threads at once (e.g. ParallelCompilation, on by default in
+        // recent .NET SDKs). The check-then-create in convProvidedTypeDefToTgt, convVarToTgt/Src,
+        // and convProvidedAssembly must be atomic: without this lock, two concurrent conversions
+        // of the same source object each mint a distinct target copy, leading to FS0193/FS0001
+        // or ArgumentException on duplicate Dictionary keys. Monitor is re-entrant, so recursive
+        // conversion of declaring/base/argument types on the same thread is fine.
+        let typeTablesLock = obj()
 
         let fixName (fullName:string) =
           if fullName.StartsWith("FSI_") then
@@ -9110,7 +9336,7 @@ namespace ProviderImplementation.ProvidedTypes
                 asm.GetType fullName |> function null -> None | x -> Some (x, true)
 
         let typeBuilder = ProvidedTypeBuilder.typeBuilder
-        let rec convTypeRef toTgt (t:Type) =
+        let rec convTypeRefUnsafe toTgt (t:Type) =
             let table = (if toTgt then typeTableFwd else typeTableBwd)
             match table.TryGetValue(t) with
             | true, newT -> newT
@@ -9124,10 +9350,22 @@ namespace ProviderImplementation.ProvidedTypes
                 | _ ->
                 let asms = (if toTgt then getTargetAssemblies() else getSourceAssemblies())
                 let fullName = fixName t.FullName
+                let asmSimpleName = t.Assembly.GetName().Name
 
+                // Use the assembly-name dictionary (O(1)) rather than a sequential scan.
+                // Fall through to None if the assembly isn't in the table, which lets the
+                // linear fallback below handle cross-assembly type forwarding edge cases.
                 let bestGuess =
-                    asms |> Seq.tryFind(fun a -> a.FullName = t.Assembly.FullName)
-                    |> Option.bind(fun a -> tryGetTypeFromAssembly toTgt t.Assembly.FullName fullName a)
+                    if toTgt then
+                        let table = getTargetAssembliesTable()
+                        match table.TryGetValue(asmSimpleName) with
+                        | true, Choice1Of2 asm -> tryGetTypeFromAssembly toTgt t.Assembly.FullName fullName asm
+                        | _ -> None
+                    else
+                        let table = getSourceAssembliesTable()
+                        match table.TryGetValue(asmSimpleName) with
+                        | true, asm -> tryGetTypeFromAssembly toTgt t.Assembly.FullName fullName asm
+                        | _ -> None
 
                 match bestGuess with
                 | Some (newT, canSave) ->
@@ -9152,7 +9390,10 @@ namespace ProviderImplementation.ProvidedTypes
                             | None -> loop (i - 1)
                     loop (asms.Count - 1)
 
-        and convType toTgt (t:Type) =
+        and convTypeRef toTgt (t: Type) =
+            lock typeTablesLock (fun () -> convTypeRefUnsafe toTgt t)
+
+        and convTypeUnsafe toTgt (t:Type) =
             let table = (if toTgt then typeTableFwd else typeTableBwd)
             match table.TryGetValue(t) with
             | true, newT -> newT
@@ -9182,6 +9423,9 @@ namespace ProviderImplementation.ProvidedTypes
 
                 else
                     convTypeRef toTgt t
+
+        and convType toTgt (t: Type) =
+            lock typeTablesLock (fun () -> convTypeUnsafe toTgt t)
 
         and convTypeToTgt ty = convType true ty
         and convTypeToSrc ty = convType false ty
@@ -9226,17 +9470,19 @@ namespace ProviderImplementation.ProvidedTypes
 
         and tryConvConstructorRefToTgt (cons: ConstructorInfo) =
             Debug.Assert((match cons with :? ProvidedConstructor as x -> not x.BelongsToTargetModel | _ -> true), "unexpected target ProvidedConstructor")
-            let declTyT = convTypeToTgt cons.DeclaringType
-            let parameterTypesT = cons.GetParameters() |> Array.map (fun p -> convTypeToTgt p.ParameterType)
-            let flags =
-                (if cons.IsStatic then BindingFlags.Static else BindingFlags.Instance)
-                ||| (if cons.IsPublic then BindingFlags.Public else BindingFlags.NonPublic )
-            let consT = declTyT.GetConstructor(flags, null,parameterTypesT, null )
-            match consT with
-            | null -> Choice1Of2 (sprintf "Constructor '%O' not found in type '%O'. This constructor may be missing in the types available in the target assemblies." cons declTyT)
-            | _ ->
-                Debug.Assert((match consT with :? ProvidedConstructor as x -> x.BelongsToTargetModel | _ -> true), "expected a target ProvidedConstructor")
-                Choice2Of2 consT
+            try
+                let declTyT = convTypeToTgt cons.DeclaringType
+                let parameterTypesT = cons.GetParameters() |> Array.map (fun p -> convTypeToTgt p.ParameterType)
+                let flags =
+                    (if cons.IsStatic then BindingFlags.Static else BindingFlags.Instance)
+                    ||| (if cons.IsPublic then BindingFlags.Public else BindingFlags.NonPublic )
+                let consT = declTyT.GetConstructor(flags, null,parameterTypesT, null )
+                match consT with
+                | null -> Choice1Of2 (sprintf "Constructor '%O' not found in type '%O'. This constructor may be missing in the types available in the target assemblies." cons declTyT)
+                | _ ->
+                    Debug.Assert((match consT with :? ProvidedConstructor as x -> x.BelongsToTargetModel | _ -> true), "expected a target ProvidedConstructor")
+                    Choice2Of2 consT
+            with ex -> Choice1Of2 (ex.Message)
 
         and convConstructorRefToTgt (cons: ConstructorInfo) =
             match tryConvConstructorRefToTgt cons with
@@ -9244,6 +9490,7 @@ namespace ProviderImplementation.ProvidedTypes
             | Choice2Of2 res -> res
 
         and convVarToSrc (v: Var) =
+          lock typeTablesLock (fun () ->
             match varTableBwd.TryGetValue v with
             | true, v -> v
             | false, _ ->
@@ -9251,7 +9498,7 @@ namespace ProviderImplementation.ProvidedTypes
                 // store the original var as we'll have to revert to it later
                 varTableBwd.Add(v, newVar)
                 varTableFwd.Add(newVar, v)
-                newVar
+                newVar)
 
         and convVarExprToSrc quotation =
             match quotation with
@@ -9260,6 +9507,7 @@ namespace ProviderImplementation.ProvidedTypes
             | _ -> failwithf "Unexpected non-variable argument: %A" quotation
 
         and convVarToTgt (v: Var) =
+          lock typeTablesLock (fun () ->
             match varTableFwd.TryGetValue v with
             | true, v -> v
             | false, _ ->
@@ -9268,7 +9516,7 @@ namespace ProviderImplementation.ProvidedTypes
                 // store it so we reuse it from now on
                 varTableFwd.Add(v, newVar)
                 varTableBwd.Add(newVar, v)
-                newVar
+                newVar)
 
 
         and convExprToTgt quotation =
@@ -9399,11 +9647,14 @@ namespace ProviderImplementation.ProvidedTypes
             CustomAttributeNamedArgument(convMemberRefToTgt x.MemberInfo, convCustomAttributesTypedArg x.TypedValue)
 
         and tryConvCustomAttributeDataToTgt (x: CustomAttributeData) =
-             // Allow a fail on AllowNullLiteralAttribute. Some downlevel FSharp.Core don't have this.
-             // In this case just skip the attribute which means null is allowed when targeting downlevel FSharp.Core.
+             // If the custom attribute's type is not available in the target reference assemblies,
+             // skip the attribute. This can happen when an attribute type is defined in the design-time
+             // assembly only, not in the target (e.g. .NET Standard 2.0) reference set. Erased type
+             // provider custom attributes are only meaningful at design time, so skipping is appropriate.
+             // Note: Some downlevel FSharp.Core don't have AllowNullLiteralAttribute either, which is
+             // handled by the same fallthrough to None.
              match tryConvConstructorRefToTgt x.Constructor  with
-             | Choice1Of2 _ when x.Constructor.DeclaringType.Name = typeof<AllowNullLiteralAttribute>.Name -> None
-             | Choice1Of2 msg -> failwith msg
+             | Choice1Of2 _ -> None
              | Choice2Of2 res ->
                  Some
                      { new CustomAttributeData () with
@@ -9414,7 +9665,7 @@ namespace ProviderImplementation.ProvidedTypes
         and convCustomAttributesDataToTgt (cattrs: IList<CustomAttributeData>) =
             cattrs |> Array.ofSeq |> Array.choose tryConvCustomAttributeDataToTgt
 
-        and convProvidedTypeDefToTgt (x: ProvidedTypeDefinition) =
+        and convProvidedTypeDefToTgtUnsafe (x: ProvidedTypeDefinition) =
           if x.IsErased && x.BelongsToTargetModel then failwithf "unexpected target type definition '%O'" x
           match typeTableFwd.TryGetValue(x) with
           | true, newT -> (newT :?> ProvidedTypeDefinition)
@@ -9496,6 +9747,11 @@ namespace ProviderImplementation.ProvidedTypes
                 parentT.PatchDeclaringTypeOfMember xT
             xT
 
+        // Serialized: the lookup and the creation must be one atomic step so a source type is only
+        // ever translated to a single target type (see typeTablesLock above).
+        and convProvidedTypeDefToTgt (x: ProvidedTypeDefinition) =
+            lock typeTablesLock (fun () -> convProvidedTypeDefToTgtUnsafe x)
+
         and convTypeDefToTgt (x: Type) =
             match x with
             | :? ProvidedTypeDefinition as x -> convProvidedTypeDefToTgt x :> Type
@@ -9567,19 +9823,20 @@ namespace ProviderImplementation.ProvidedTypes
             convMemberDefToTgt declTyT x :?> ProvidedMethod
 
         and convProvidedAssembly (assembly: ProvidedAssembly) =
-          match assemblyTableFwd.TryGetValue(assembly) with
-          | true, newT -> newT
-          | false, _ ->
-            let tgtAssembly = ProvidedAssembly(true, assembly.GetName(), assembly.Location, K(convCustomAttributesDataToTgt(assembly.GetCustomAttributesData())))
+          lock typeTablesLock (fun () ->
+            match assemblyTableFwd.TryGetValue(assembly) with
+            | true, newT -> newT
+            | false, _ ->
+              let tgtAssembly = ProvidedAssembly(true, assembly.GetName(), assembly.Location, K(convCustomAttributesDataToTgt(assembly.GetCustomAttributesData())))
 
-            for (types, enclosingGeneratedTypeNames) in assembly.GetTheTypes() do
-                let typesT = Array.map convProvidedTypeDefToTgt types
-                tgtAssembly.AddTheTypes (typesT, enclosingGeneratedTypeNames)
+              for (types, enclosingGeneratedTypeNames) in assembly.GetTheTypes() do
+                  let typesT = Array.map convProvidedTypeDefToTgt types
+                  tgtAssembly.AddTheTypes (typesT, enclosingGeneratedTypeNames)
 
-            assemblyTableFwd.Add(assembly, tgtAssembly)
-            this.AddSourceAssembly(assembly)
-            this.AddTargetAssembly(assembly.GetName(), tgtAssembly)
-            (tgtAssembly :> Assembly)
+              assemblyTableFwd.Add(assembly, tgtAssembly)
+              this.AddSourceAssembly(assembly)
+              this.AddTargetAssembly(assembly.GetName(), tgtAssembly)
+              (tgtAssembly :> Assembly))
 
         let rec convNamespaceToTgt (x: IProvidedNamespace) =
             { new IProvidedNamespace with
@@ -12477,7 +12734,15 @@ namespace ProviderImplementation.ProvidedTypes
                   generatePdb=generatePdb
                   // These must use structural comparison since they are keyed by arrays
                   guids=MetadataTable<_>.New("guids", HashIdentity.Structural)
-                  blobs= MetadataTable<_>.New("blobs", HashIdentity.Structural)
+                  // Structural hashing of byte[] only reads the first 19 bytes, so blobs sharing a prefix
+                  // (e.g. XML doc attributes) would all fall in one bucket; hash the whole array.
+                  blobs= MetadataTable<_>.New("blobs",
+                            { new System.Collections.Generic.IEqualityComparer<byte[]> with
+                                member __.Equals(a, b) = (a = b)
+                                member __.GetHashCode(a) =
+                                    let mutable h = a.Length
+                                    for b in a do h <- h * 31 + int b
+                                    h })
                   strings= MetadataTable<_>.New("strings", EqualityComparer.Default)
                   userStrings= MetadataTable<_>.New("user strings", EqualityComparer.Default) }
 
@@ -13841,6 +14106,7 @@ namespace ProviderImplementation.ProvidedTypes
         member __.DefineGenericParameter(name, attrs) =  let eb = ILGenericParameterBuilder(name, attrs) in gparams.Add eb; eb
         member __.DefineParameter(i, attrs, parameterName) =  ilParams.[i].SetData(attrs, parameterName) ; ilParams.[i]
         member __.SetCustomAttribute(ca) = cattrs.Add(ca)
+        member __.SetImplementationFlags(f: MethodImplAttributes) = implflags <- f
         member __.GetILGenerator() = let ilg = ILGenerator(methodName) in body <- Some ilg; ilg
         member __.FormalMethodRef =
             let cc = (if ILMethodDef.ComputeIsStatic attrs then ILCallingConv.Static else ILCallingConv.Instance)
@@ -13961,9 +14227,9 @@ namespace ProviderImplementation.ProvidedTypes
             //SecurityDecls=emptyILSecurityDecls;
             //HasSecurity=false;
               NestedTypes = ILTypeDefs( lazy [| for x in nestedTypes -> let td = x.Content in td.Namespace, td.Name, lazy td |] )
-              Fields = { new ILFieldDefs with member __.Entries = [| for x in fields -> x.Content |] }
-              Properties = { new ILPropertyDefs with member __.Entries = [| for x in props -> x.Content |] }
-              Events = { new ILEventDefs with member __.Entries = [| for x in events -> x.Content |] }
+              Fields = ILFieldDefs(lazy [| for x in fields -> x.Content |])
+              Properties = ILPropertyDefs(lazy [| for x in props -> x.Content |])
+              Events = ILEventDefs(lazy [| for x in events -> x.Content |])
               Methods = ILMethodDefs (lazy [| for x in methods -> x.Content |])
               MethodImpls = { new ILMethodImplDefs  with member __.Entries = methodImpls.ToArray() }
               CustomAttrs = mkILCustomAttrs (cattrs.ToArray())
@@ -14030,7 +14296,161 @@ namespace ProviderImplementation.ProvidedTypes
         | Address = 2
         | Value = 3
 
+    /// Precomputed expression patterns used by CodeGenerator when emitting member bodies.
+    ///
+    /// Evaluating the quotation literals below deserializes them, which involves binding
+    /// methods via reflection (GetGenericArguments/MakeGenericType etc.). A CodeGenerator is
+    /// constructed for every emitted member body, so these must be computed once per assembly
+    /// compilation rather than in the CodeGenerator constructor: for providers with thousands
+    /// of members the repeated deserialization dominated compile time (issue #341).
+    type CodeGenPatterns(convTypeToTgt: Type -> Type) =
+
+        let languagePrimitivesType() = (convTypeToTgt (typedefof<list<_>>.Assembly.GetType("Microsoft.FSharp.Core.LanguagePrimitives")))
+
+        let (|SpecificCall|_|) templateParameter =
+            // Note: precomputation
+            match templateParameter with
+            | (Lambdas(_, Call(_, minfo1, _)) | Call(_, minfo1, _)) ->
+                let targetType = convTypeToTgt minfo1.DeclaringType
+                let minfo1 = targetType.GetMethod(minfo1.Name, bindAll)
+                let isg1 = minfo1.IsGenericMethod
+                let gmd =
+                    if minfo1.IsGenericMethodDefinition then
+                        minfo1
+                    elif isg1 then
+                        minfo1.GetGenericMethodDefinition()
+                    else null
+
+                // end-of-precomputation
+
+                (fun tm ->
+                   match tm with
+                   | Call(obj, minfo2, args)
+                      when (minfo1.MetadataToken = minfo2.MetadataToken &&
+                            if isg1 then
+                              minfo2.IsGenericMethod && gmd = minfo2.GetGenericMethodDefinition()
+                            else
+                              minfo1 = minfo2) ->
+                       Some(obj, (minfo2.GetGenericArguments() |> Array.toList), args)
+                   | _ -> None)
+            | _ ->
+                 invalidArg "templateParameter" "The parameter is not a recognized method name"
+
+        let makeDecimalPattern =
+            let minfo1 = languagePrimitivesType().GetNestedType("IntrinsicFunctions").GetMethod("MakeDecimal")
+            (fun tm ->
+               match tm with
+               | Call(None, minfo2, args)
+                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
+                        minfo1 = minfo2) ->
+                   Some(args)
+               | _ -> None)
+
+        let nanPattern =
+            let operatorsType = convTypeToTgt (typedefof<list<_>>.Assembly.GetType("Microsoft.FSharp.Core.Operators"))
+            let minfo1 = operatorsType.GetProperty("NaN").GetGetMethod()
+            (fun e ->
+                match e with
+                | Call(None, minfo2, [])
+                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
+                        minfo1 = minfo2) ->
+                    Some()
+                | _ -> None)
+
+        let nanSinglePattern =
+            let operatorsType = convTypeToTgt (typedefof<list<_>>.Assembly.GetType("Microsoft.FSharp.Core.Operators"))
+            let minfo1 = operatorsType.GetProperty("NaNSingle").GetGetMethod()
+            (fun e ->
+                match e with
+                | Call(None, minfo2, [])
+                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
+                        minfo1 = minfo2) ->
+                    Some()
+                | _ -> None)
+
+        let lessThanGenericMethod =
+            match <@@ (<) @@> with
+            | DerivedPatterns.Lambdas(_, Call(None, meth, _)) ->
+                let targetType = convTypeToTgt meth.DeclaringType
+                targetType.GetMethod(meth.Name, bindAll)
+            | _ -> failwith "Unreachable"
+
+        member _.MakeDecimal = makeDecimalPattern
+        member _.NaN = nanPattern
+        member _.NaNSingle = nanSinglePattern
+
+        member val TypeOf = (|SpecificCall|_|) <@ typeof<obj> @>
+
+        member val LessThan = (|SpecificCall|_|) <@ (<) @>
+        member val GreaterThan = (|SpecificCall|_|) <@ (>) @>
+        member val LessThanOrEqual = (|SpecificCall|_|) <@ (<=) @>
+        member val GreaterThanOrEqual = (|SpecificCall|_|) <@ (>=) @>
+        member val Equals = (|SpecificCall|_|) <@ (=) @>
+        member val NotEquals = (|SpecificCall|_|) <@ (<>) @>
+        member val Multiply = (|SpecificCall|_|) <@ (*) @>
+        member val Addition = (|SpecificCall|_|) <@ (+) @>
+        member val Subtraction = (|SpecificCall|_|) <@ (-) @>
+        member val UnaryNegation = (|SpecificCall|_|) <@ (~-) @>
+        member val Division = (|SpecificCall|_|) <@ (/) @>
+        member val UnaryPlus = (|SpecificCall|_|) <@ (~+) @>
+        member val Modulus = (|SpecificCall|_|) <@ (%) @>
+        member val LeftShift = (|SpecificCall|_|) <@ (<<<) @>
+        member val RightShift = (|SpecificCall|_|) <@ (>>>) @>
+        member val And = (|SpecificCall|_|) <@ (&&&) @>
+        member val Or = (|SpecificCall|_|) <@ (|||) @>
+        member val Xor = (|SpecificCall|_|) <@ (^^^) @>
+        member val Not = (|SpecificCall|_|) <@ (~~~) @>
+        member val Max = (|SpecificCall|_|) <@ max @>
+        member val Min = (|SpecificCall|_|) <@ min @>
+        member val CallByte = (|SpecificCall|_|) <@ byte @>
+        member val CallSByte = (|SpecificCall|_|) <@ sbyte @>
+        member val CallUInt16 = (|SpecificCall|_|) <@ uint16 @>
+        member val CallInt16 = (|SpecificCall|_|) <@ int16 @>
+        member val CallUInt32 = (|SpecificCall|_|) <@ uint32 @>
+        member val CallInt = (|SpecificCall|_|) <@ int @>
+        member val CallInt32 = (|SpecificCall|_|) <@ int32 @>
+        member val CallUInt64 = (|SpecificCall|_|) <@ uint64 @>
+        member val CallInt64 = (|SpecificCall|_|) <@ int64 @>
+        member val CallSingle = (|SpecificCall|_|) <@ single @>
+        member val CallFloat32 = (|SpecificCall|_|) <@ float32 @>
+        member val CallDouble = (|SpecificCall|_|) <@ double @>
+        member val CallFloat = (|SpecificCall|_|) <@ float @>
+        member val CallDecimal = (|SpecificCall|_|) <@ decimal @>
+        member val CallChar = (|SpecificCall|_|) <@ char @>
+        member val Ignore = (|SpecificCall|_|) <@ ignore @>
+        member val GetArray = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray @>
+        member val GetArray2D = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray2D @>
+        member val GetArray3D = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray3D @>
+        member val GetArray4D = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray4D @>
+
+        member val Abs = (|SpecificCall|_|) <@ abs @>
+        member val Acos = (|SpecificCall|_|) <@ acos @>
+        member val Asin = (|SpecificCall|_|) <@ asin @>
+        member val Atan = (|SpecificCall|_|) <@ atan @>
+        member val Atan2 = (|SpecificCall|_|) <@ atan2 @>
+        member val Ceil = (|SpecificCall|_|) <@ ceil @>
+        member val Exp = (|SpecificCall|_|) <@ exp @>
+        member val Floor = (|SpecificCall|_|) <@ floor @>
+        member val Truncate = (|SpecificCall|_|) <@ truncate @>
+        member val Round = (|SpecificCall|_|) <@ round @>
+        member val Sign = (|SpecificCall|_|) <@ sign @>
+        member val Log = (|SpecificCall|_|) <@ log @>
+        member val Log10 = (|SpecificCall|_|) <@ log10 @>
+        member val Sqrt = (|SpecificCall|_|) <@ sqrt @>
+        member val Cos = (|SpecificCall|_|) <@ cos @>
+        member val Cosh = (|SpecificCall|_|) <@ cosh @>
+        member val Sin = (|SpecificCall|_|) <@ sin @>
+        member val Sinh = (|SpecificCall|_|) <@ sinh @>
+        member val Tan = (|SpecificCall|_|) <@ tan @>
+        member val Tanh = (|SpecificCall|_|) <@ tanh @>
+        member val Pow = (|SpecificCall|_|) <@ ( ** ) @>
+
+        member _.MkLessThan (a1 : Expr) (a2 : Expr) =
+            let m = lessThanGenericMethod.MakeGenericMethod(a1.Type)
+            Expr.Call(m, [a1; a2])
+
     type CodeGenerator(assemblyMainModule: ILModuleBuilder,
+                       codeGenPatterns: CodeGenPatterns,
                        genUniqueTypeName: (unit -> string),
                        implicitCtorArgsAsFields: ILFieldBuilder list,
                        convTypeToTgt: Type -> Type,
@@ -14091,137 +14511,78 @@ namespace ProviderImplementation.ProvidedTypes
                         && (x.GetParameters() |> Array.map (fun i -> i.ParameterType)) = tps)
 
 
-        let (|SpecificCall|_|) templateParameter =
-            // Note: precomputation
-            match templateParameter with
-            | (Lambdas(_, Call(_, minfo1, _)) | Call(_, minfo1, _)) ->
-                let targetType = convTypeToTgt minfo1.DeclaringType
-                let minfo1 = targetType.GetMethod(minfo1.Name, bindAll)
-                let isg1 = minfo1.IsGenericMethod
-                let gmd =
-                    if minfo1.IsGenericMethodDefinition then
-                        minfo1
-                    elif isg1 then
-                        minfo1.GetGenericMethodDefinition()
-                    else null
+        // These patterns are precomputed once per assembly compilation in CodeGenPatterns:
+        // evaluating their quotation literals here would deserialize them on every
+        // CodeGenerator construction, i.e. once per emitted member body (issue #341).
+        let (|MakeDecimal|_|) = codeGenPatterns.MakeDecimal
+        let (|NaN|_|) = codeGenPatterns.NaN
+        let (|NaNSingle|_|) = codeGenPatterns.NaNSingle
 
-                // end-of-precomputation
+        let (|TypeOf|_|) = codeGenPatterns.TypeOf
 
-                (fun tm ->
-                   match tm with
-                   | Call(obj, minfo2, args)
-                      when (minfo1.MetadataToken = minfo2.MetadataToken &&
-                            if isg1 then
-                              minfo2.IsGenericMethod && gmd = minfo2.GetGenericMethodDefinition()
-                            else
-                              minfo1 = minfo2) ->
-                       Some(obj, (minfo2.GetGenericArguments() |> Array.toList), args)
-                   | _ -> None)
-            | _ ->
-                 invalidArg "templateParameter" "The parameter is not a recognized method name"
+        let (|LessThan|_|) = codeGenPatterns.LessThan
+        let (|GreaterThan|_|) = codeGenPatterns.GreaterThan
+        let (|LessThanOrEqual|_|) = codeGenPatterns.LessThanOrEqual
+        let (|GreaterThanOrEqual|_|) = codeGenPatterns.GreaterThanOrEqual
+        let (|Equals|_|) = codeGenPatterns.Equals
+        let (|NotEquals|_|) = codeGenPatterns.NotEquals
+        let (|Multiply|_|) = codeGenPatterns.Multiply
+        let (|Addition|_|) = codeGenPatterns.Addition
+        let (|Subtraction|_|) = codeGenPatterns.Subtraction
+        let (|UnaryNegation|_|) = codeGenPatterns.UnaryNegation
+        let (|Division|_|) = codeGenPatterns.Division
+        let (|UnaryPlus|_|) = codeGenPatterns.UnaryPlus
+        let (|Modulus|_|) = codeGenPatterns.Modulus
+        let (|LeftShift|_|) = codeGenPatterns.LeftShift
+        let (|RightShift|_|) = codeGenPatterns.RightShift
+        let (|And|_|) = codeGenPatterns.And
+        let (|Or|_|) = codeGenPatterns.Or
+        let (|Xor|_|) = codeGenPatterns.Xor
+        let (|Not|_|) = codeGenPatterns.Not
+        let (|Max|_|) = codeGenPatterns.Max
+        let (|Min|_|) = codeGenPatterns.Min
+        let (|CallByte|_|) = codeGenPatterns.CallByte
+        let (|CallSByte|_|) = codeGenPatterns.CallSByte
+        let (|CallUInt16|_|) = codeGenPatterns.CallUInt16
+        let (|CallInt16|_|) = codeGenPatterns.CallInt16
+        let (|CallUInt32|_|) = codeGenPatterns.CallUInt32
+        let (|CallInt|_|) = codeGenPatterns.CallInt
+        let (|CallInt32|_|) = codeGenPatterns.CallInt32
+        let (|CallUInt64|_|) = codeGenPatterns.CallUInt64
+        let (|CallInt64|_|) = codeGenPatterns.CallInt64
+        let (|CallSingle|_|) = codeGenPatterns.CallSingle
+        let (|CallFloat32|_|) = codeGenPatterns.CallFloat32
+        let (|CallDouble|_|) = codeGenPatterns.CallDouble
+        let (|CallFloat|_|) = codeGenPatterns.CallFloat
+        let (|CallDecimal|_|) = codeGenPatterns.CallDecimal
+        let (|CallChar|_|) = codeGenPatterns.CallChar
+        let (|Ignore|_|) = codeGenPatterns.Ignore
+        let (|GetArray|_|) = codeGenPatterns.GetArray
+        let (|GetArray2D|_|) = codeGenPatterns.GetArray2D
+        let (|GetArray3D|_|) = codeGenPatterns.GetArray3D
+        let (|GetArray4D|_|) = codeGenPatterns.GetArray4D
 
-        let (|MakeDecimal|_|) =
-            let minfo1 = languagePrimitivesType().GetNestedType("IntrinsicFunctions").GetMethod("MakeDecimal")
-            (fun tm ->
-               match tm with
-               | Call(None, minfo2, args)
-                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
-                        minfo1 = minfo2) ->
-                   Some(args)
-               | _ -> None)
-
-        let (|NaN|_|) =
-            let operatorsType = convTypeToTgt (typedefof<list<_>>.Assembly.GetType("Microsoft.FSharp.Core.Operators"))
-            let minfo1 = operatorsType.GetProperty("NaN").GetGetMethod()
-            (fun e ->
-                match e with
-                | Call(None, minfo2, [])
-                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
-                        minfo1 = minfo2) ->
-                    Some()
-                | _ -> None)
-
-        let (|NaNSingle|_|) =
-            let operatorsType = convTypeToTgt (typedefof<list<_>>.Assembly.GetType("Microsoft.FSharp.Core.Operators"))
-            let minfo1 = operatorsType.GetProperty("NaNSingle").GetGetMethod()
-            (fun e ->
-                match e with
-                | Call(None, minfo2, [])
-                  when (minfo1.MetadataToken = minfo2.MetadataToken &&
-                        minfo1 = minfo2) ->
-                    Some()
-                | _ -> None)
-
-        let (|TypeOf|_|) = (|SpecificCall|_|) <@ typeof<obj> @>
-
-        let (|LessThan|_|) = (|SpecificCall|_|) <@ (<) @>
-        let (|GreaterThan|_|) = (|SpecificCall|_|) <@ (>) @>
-        let (|LessThanOrEqual|_|) = (|SpecificCall|_|) <@ (<=) @>
-        let (|GreaterThanOrEqual|_|) = (|SpecificCall|_|) <@ (>=) @>
-        let (|Equals|_|) = (|SpecificCall|_|) <@ (=) @>
-        let (|NotEquals|_|) = (|SpecificCall|_|) <@ (<>) @>
-        let (|Multiply|_|) = (|SpecificCall|_|) <@ (*) @>
-        let (|Addition|_|) = (|SpecificCall|_|) <@ (+) @>
-        let (|Subtraction|_|) = (|SpecificCall|_|) <@ (-) @>
-        let (|UnaryNegation|_|) = (|SpecificCall|_|) <@ (~-) @>
-        let (|Division|_|) = (|SpecificCall|_|) <@ (/) @>
-        let (|UnaryPlus|_|) = (|SpecificCall|_|) <@ (~+) @>
-        let (|Modulus|_|) = (|SpecificCall|_|) <@ (%) @>
-        let (|LeftShift|_|) = (|SpecificCall|_|) <@ (<<<) @>
-        let (|RightShift|_|) = (|SpecificCall|_|) <@ (>>>) @>
-        let (|And|_|) = (|SpecificCall|_|) <@ (&&&) @>
-        let (|Or|_|) = (|SpecificCall|_|) <@ (|||) @>
-        let (|Xor|_|) = (|SpecificCall|_|) <@ (^^^) @>
-        let (|Not|_|) = (|SpecificCall|_|) <@ (~~~) @>
-        //let (|Compare|_|) = (|SpecificCall|_|) <@ compare @>
-        let (|Max|_|) = (|SpecificCall|_|) <@ max @>
-        let (|Min|_|) = (|SpecificCall|_|) <@ min @>
-        //let (|Hash|_|) = (|SpecificCall|_|) <@ hash @>
-        let (|CallByte|_|) = (|SpecificCall|_|) <@ byte @>
-        let (|CallSByte|_|) = (|SpecificCall|_|) <@ sbyte @>
-        let (|CallUInt16|_|) = (|SpecificCall|_|) <@ uint16 @>
-        let (|CallInt16|_|) = (|SpecificCall|_|) <@ int16 @>
-        let (|CallUInt32|_|) = (|SpecificCall|_|) <@ uint32 @>
-        let (|CallInt|_|) = (|SpecificCall|_|) <@ int @>
-        let (|CallInt32|_|) = (|SpecificCall|_|) <@ int32 @>
-        let (|CallUInt64|_|) = (|SpecificCall|_|) <@ uint64 @>
-        let (|CallInt64|_|) = (|SpecificCall|_|) <@ int64 @>
-        let (|CallSingle|_|) = (|SpecificCall|_|) <@ single @>
-        let (|CallFloat32|_|) = (|SpecificCall|_|) <@ float32 @>
-        let (|CallDouble|_|) = (|SpecificCall|_|) <@ double @>
-        let (|CallFloat|_|) = (|SpecificCall|_|) <@ float @>
-        let (|CallDecimal|_|) = (|SpecificCall|_|) <@ decimal @>
-        let (|CallChar|_|) = (|SpecificCall|_|) <@ char @>
-        let (|Ignore|_|) = (|SpecificCall|_|) <@ ignore @>
-        let (|GetArray|_|) = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray @>
-        let (|GetArray2D|_|) = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray2D @>
-        let (|GetArray3D|_|) = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray3D @>
-        let (|GetArray4D|_|) = (|SpecificCall|_|) <@ LanguagePrimitives.IntrinsicFunctions.GetArray4D @>
-
-        let (|Abs|_|) = (|SpecificCall|_|) <@ abs @>
-        let (|Acos|_|) = (|SpecificCall|_|) <@ acos @>
-        let (|Asin|_|) = (|SpecificCall|_|) <@ asin @>
-        let (|Atan|_|) = (|SpecificCall|_|) <@ atan @>
-        let (|Atan2|_|) = (|SpecificCall|_|) <@ atan2 @>
-        let (|Ceil|_|) = (|SpecificCall|_|) <@ ceil @>
-        let (|Exp|_|) = (|SpecificCall|_|) <@ exp @>
-        let (|Floor|_|) = (|SpecificCall|_|) <@ floor @>
-        let (|Truncate|_|) = (|SpecificCall|_|) <@ truncate @>
-        let (|Round|_|) = (|SpecificCall|_|) <@ round @>
-        let (|Sign|_|) = (|SpecificCall|_|) <@ sign @>
-        let (|Log|_|) = (|SpecificCall|_|) <@ log @>
-        let (|Log10|_|) = (|SpecificCall|_|) <@ log10 @>
-        let (|Sqrt|_|) = (|SpecificCall|_|) <@ sqrt @>
-        let (|Cos|_|) = (|SpecificCall|_|) <@ cos @>
-        let (|Cosh|_|) = (|SpecificCall|_|) <@ cosh @>
-        let (|Sin|_|) = (|SpecificCall|_|) <@ sin @>
-        let (|Sinh|_|) = (|SpecificCall|_|) <@ sinh @>
-        let (|Tan|_|) = (|SpecificCall|_|) <@ tan @>
-        let (|Tanh|_|) = (|SpecificCall|_|) <@ tanh @>
-        //let (|Range|_|) = (|SpecificCall|_|) <@ (..) @>
-        //let (|RangeStep|_|) = (|SpecificCall|_|) <@ (.. ..) @>
-        let (|Pow|_|) = (|SpecificCall|_|) <@ ( ** ) @>
-        //let (|Pown|_|) = (|SpecificCall|_|) <@ pown @>
+        let (|Abs|_|) = codeGenPatterns.Abs
+        let (|Acos|_|) = codeGenPatterns.Acos
+        let (|Asin|_|) = codeGenPatterns.Asin
+        let (|Atan|_|) = codeGenPatterns.Atan
+        let (|Atan2|_|) = codeGenPatterns.Atan2
+        let (|Ceil|_|) = codeGenPatterns.Ceil
+        let (|Exp|_|) = codeGenPatterns.Exp
+        let (|Floor|_|) = codeGenPatterns.Floor
+        let (|Truncate|_|) = codeGenPatterns.Truncate
+        let (|Round|_|) = codeGenPatterns.Round
+        let (|Sign|_|) = codeGenPatterns.Sign
+        let (|Log|_|) = codeGenPatterns.Log
+        let (|Log10|_|) = codeGenPatterns.Log10
+        let (|Sqrt|_|) = codeGenPatterns.Sqrt
+        let (|Cos|_|) = codeGenPatterns.Cos
+        let (|Cosh|_|) = codeGenPatterns.Cosh
+        let (|Sin|_|) = codeGenPatterns.Sin
+        let (|Sinh|_|) = codeGenPatterns.Sinh
+        let (|Tan|_|) = codeGenPatterns.Tan
+        let (|Tanh|_|) = codeGenPatterns.Tanh
+        let (|Pow|_|) = codeGenPatterns.Pow
 
         let mathOp t1 name =
             match t1 with
@@ -14237,13 +14598,7 @@ namespace ProviderImplementation.ProvidedTypes
                 ilg.Emit(I_call(Normalcall, transMeth m, None))
             | _ -> failwithf "%s not supported for type %s" name t1.Name
 
-        let lessThan (a1 : Expr) (a2 : Expr) =
-            match <@@ (<) @@> with
-            | DerivedPatterns.Lambdas(vars, Call(None, meth, _)) ->
-                let targetType = convTypeToTgt meth.DeclaringType
-                let m = targetType.GetMethod(meth.Name, bindAll).MakeGenericMethod(a1.Type)
-                Expr.Call(m, [a1; a2])
-            | _ -> failwith "Unreachable"
+        let lessThan (a1 : Expr) (a2 : Expr) = codeGenPatterns.MkLessThan a1 a2
 
         let isEmpty s = (s = ExpectedStackState.Empty)
         let isAddress s = (s = ExpectedStackState.Address)
@@ -14296,7 +14651,7 @@ namespace ProviderImplementation.ProvidedTypes
             let unitType = transType (convTypeToTgt (typeof<unit>))
             let expectedState = if (retType = ILType.Void || retType.QualifiedName = unitType.QualifiedName) then ExpectedStackState.Empty else ExpectedStackState.Value
             let lambdaParamVars = [| Var("this", typeof<obj>); v|]
-            let codeGen = CodeGenerator(assemblyMainModule, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, lambdaLocals, lambdaParamVars)
+            let codeGen = CodeGenerator(assemblyMainModule, codeGenPatterns, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, lambdaLocals, lambdaParamVars)
             codeGen.EmitExpr (expectedState, body)
             if retType.QualifiedName = unitType.QualifiedName then
                 ilg.Emit(I_ldnull)
@@ -14438,6 +14793,7 @@ namespace ProviderImplementation.ProvidedTypes
             | LessThan(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Double | Single
@@ -14456,6 +14812,7 @@ namespace ProviderImplementation.ProvidedTypes
             | GreaterThan(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Double | Single
@@ -14474,6 +14831,7 @@ namespace ProviderImplementation.ProvidedTypes
             | LessThanOrEqual(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Int16 | Int32 | Int64 ->
@@ -14500,6 +14858,7 @@ namespace ProviderImplementation.ProvidedTypes
             | GreaterThanOrEqual(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Int16 | Int32 | Int64 ->
@@ -14525,6 +14884,7 @@ namespace ProviderImplementation.ProvidedTypes
             | Equals(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Double | Single
@@ -14540,6 +14900,7 @@ namespace ProviderImplementation.ProvidedTypes
             | NotEquals(None, [t1], [a1; a2]) ->
                 emitExpr ExpectedStackState.Value a1
                 emitExpr ExpectedStackState.Value a2
+                let t1 = if t1.IsEnum then t1.GetEnumUnderlyingType() else t1
                 match t1 with
                 | Bool | SByte | Char
                 | Double | Single
@@ -15411,6 +15772,8 @@ namespace ProviderImplementation.ProvidedTypes
         let ctorMap = Dictionary<ProvidedConstructor, ILMethodBuilder>(HashIdentity.Reference)
         let methMap = Dictionary<ProvidedMethod, ILMethodBuilder>(HashIdentity.Reference)
         let fieldMap = Dictionary<FieldInfo, ILFieldBuilder>(HashIdentity.Reference)
+        let transTypeCache = Dictionary<Type, ILType>()
+        let transTypeRefCache = Dictionary<Type, ILTypeRef>()
         let genUniqueTypeName() =
             // lambda name should be unique across all types that all type provider might contribute in result assembly
             sprintf "Lambda%O" (Guid.NewGuid())
@@ -15434,20 +15797,26 @@ namespace ProviderImplementation.ProvidedTypes
             | _ -> ()
 
         let rec transType (ty:Type) =
+            match transTypeCache.TryGetValue(ty) with
+            | true, ilTy -> ilTy
+            | false, _ ->
             if (match ty with :? ProvidedTypeDefinition as ty -> not ty.BelongsToTargetModel | _ -> false) then failwithf "expected '%O' to belong to the target model" ty
-            if ty.IsGenericParameter then ILType.Var ty.GenericParameterPosition
-            elif ty.HasElementType then
-                let ety = transType (ty.GetElementType())
-                if ty.IsArray then
-                    let rank = ty.GetArrayRank()
-                    if rank = 1 then ILType.Array(ILArrayShape.SingleDimensional, ety)
-                    else ILType.Array(ILArrayShape.FromRank rank, ety)
-                elif ty.IsPointer then ILType.Ptr ety
-                elif ty.IsByRef then ILType.Byref ety
-                else failwith "unexpected type with element type"
-            elif ty.Namespace = "System" && ty.Name = "Void" then ILType.Void
-            elif ty.IsValueType then ILType.Value (transTypeSpec ty)
-            else ILType.Boxed (transTypeSpec ty)
+            let ilTy =
+                if ty.IsGenericParameter then ILType.Var ty.GenericParameterPosition
+                elif ty.HasElementType then
+                    let ety = transType (ty.GetElementType())
+                    if ty.IsArray then
+                        let rank = ty.GetArrayRank()
+                        if rank = 1 then ILType.Array(ILArrayShape.SingleDimensional, ety)
+                        else ILType.Array(ILArrayShape.FromRank rank, ety)
+                    elif ty.IsPointer then ILType.Ptr ety
+                    elif ty.IsByRef then ILType.Byref ety
+                    else failwith "unexpected type with element type"
+                elif ty.Namespace = "System" && ty.Name = "Void" then ILType.Void
+                elif ty.IsValueType then ILType.Value (transTypeSpec ty)
+                else ILType.Boxed (transTypeSpec ty)
+            transTypeCache.[ty] <- ilTy
+            ilTy
 
         and transTypeSpec (ty: Type) =
             if ty.IsGenericType then
@@ -15457,7 +15826,12 @@ namespace ProviderImplementation.ProvidedTypes
 
         and transTypeRef (ty: Type) =
             let ty = if ty.IsGenericType then ty.GetGenericTypeDefinition() else ty
-            ILTypeRef(transTypeRefScope ty, StructOption.ofObj (if ty.IsNested then null else ty.Namespace), ty.Name)
+            match transTypeRefCache.TryGetValue(ty) with
+            | true, tref -> tref
+            | false, _ ->
+            let tref = ILTypeRef(transTypeRefScope ty, StructOption.ofObj (if ty.IsNested then null else ty.Namespace), ty.Name)
+            transTypeRefCache.[ty] <- tref
+            tref
 
         and transTypeRefScope (ty: Type): ILTypeRefScope =
             match ty.DeclaringType with
@@ -15494,14 +15868,21 @@ namespace ProviderImplementation.ProvidedTypes
                 let f2 = f.GetDefinition()
                 ILFieldSpec(ILFieldRef (transTypeRef f2.DeclaringType, f2.Name, transType f2.FieldType), transType f.DeclaringType)
 
+        let transMethRefCache = Dictionary<MethodInfo, ILMethodRef>()
+
         let transMethRef (m:MethodInfo) =
             if (match m with :? ProvidedMethod as m -> not m.BelongsToTargetModel | _ -> false) then failwithf "expected '%O' to belong to the target model" m
             // Remove the generic instantiations to get the uninstantiated identity of the method
             let m2 = m.GetDefinition()
+            match transMethRefCache.TryGetValue(m2) with
+            | true, mref -> mref
+            | false, _ ->
             let ptys = [| for p in m2.GetParameters() -> transType p.ParameterType |]
             let genarity = (if m2.IsGenericMethod then m2.GetGenericArguments().Length else 0)
             let cc = (if m2.IsStatic then ILCallingConv.Static else ILCallingConv.Instance)
-            ILMethodRef (transTypeRef m2.DeclaringType, cc, genarity, m2.Name, ptys, transType m2.ReturnType)
+            let mref = ILMethodRef (transTypeRef m2.DeclaringType, cc, genarity, m2.Name, ptys, transType m2.ReturnType)
+            transMethRefCache.[m2] <- mref
+            mref
 
         let transMeth (m:MethodInfo): ILMethodSpec =
             match m with
@@ -15538,19 +15919,26 @@ namespace ProviderImplementation.ProvidedTypes
 
         let defineCustomAttrs f (cattrs: IList<CustomAttributeData>) =
             for attr in cattrs do
-                let constructorArgs = [ for x in attr.ConstructorArguments -> x.Value ]
-                let transValue (o:obj) =
+                // When custom attribute data is obtained via real .NET reflection (GetCustomAttributesData()),
+                // array-typed constructor/named arguments have their Value as IReadOnlyList<CustomAttributeTypedArgument>
+                // rather than a plain obj[].  Unwrap this so the downstream encoder receives obj[] as expected.
+                let rec transValue (o:obj) =
                     match o with
                     | :? Type as t -> box (transType t)
+                    | :? IReadOnlyList<CustomAttributeTypedArgument> as elems ->
+                        elems |> Seq.map (fun e -> transValue e.Value) |> Seq.toArray |> box
                     | v -> v
-                let namedProps = [ for x in attr.NamedArguments do match x.MemberInfo with :? PropertyInfo as pi -> yield ILCustomAttrNamedArg(pi.Name, transType x.TypedValue.ArgumentType, x.TypedValue.Value) | _ -> () ]
-                let namedFields = [ for x in attr.NamedArguments do match x.MemberInfo with :? FieldInfo as pi -> yield ILCustomAttrNamedArg(pi.Name, transType x.TypedValue.ArgumentType, x.TypedValue.Value) | _ -> () ]
+                let constructorArgs = [ for x in attr.ConstructorArguments -> transValue x.Value ]
+                let namedProps = [ for x in attr.NamedArguments do match x.MemberInfo with :? PropertyInfo as pi -> yield ILCustomAttrNamedArg(pi.Name, transType x.TypedValue.ArgumentType, transValue x.TypedValue.Value) | _ -> () ]
+                let namedFields = [ for x in attr.NamedArguments do match x.MemberInfo with :? FieldInfo as pi -> yield ILCustomAttrNamedArg(pi.Name, transType x.TypedValue.ArgumentType, transValue x.TypedValue.Value) | _ -> () ]
                 let ca = mkILCustomAttribMethRef (transCtorSpec attr.Constructor, constructorArgs, namedProps, namedFields)
                 f ca
 
         member __.Compile(isHostedExecution) =
             let providedTypeDefinitionsT = targetAssembly.GetTheTypes() |> Array.collect (fun (tds, nsps) -> Array.map (fun td -> (td, nsps)) tds)
             let ilg = context.ILGlobals
+            // Precompute the patterns shared by every CodeGenerator constructed below (see CodeGenPatterns)
+            let codeGenPatterns = CodeGenPatterns(convTypeToTgt)
             let assemblyName = targetAssembly.GetName()
             let assemblyFileName = targetAssembly.Location
             let assemblyBuilder =
@@ -15617,6 +16005,7 @@ namespace ProviderImplementation.ProvidedTypes
                 match ptdT with
                 | None -> ()
                 | Some ptdT ->
+                    let isDelegateType = not (isNull ptdT.BaseType) && ptdT.BaseType.FullName = "System.MulticastDelegate"
                     for cinfo in ptdT.GetConstructors(bindAll) do
                         match cinfo with
                         | :? ProvidedConstructor as pcinfo when not (ctorMap.ContainsKey pcinfo)  ->
@@ -15629,6 +16018,9 @@ namespace ProviderImplementation.ProvidedTypes
                                     for (i, p) in cinfo.GetParameters() |> Seq.mapi (fun i x -> (i, x)) do
                                         cb.DefineParameter(i+1, ParameterAttributes.None, p.Name) |> ignore
                                     cb
+                            // Delegate constructors use Runtime implementation; they have no IL body
+                            if isDelegateType then
+                                cb.SetImplementationFlags(MethodImplAttributes.Runtime ||| MethodImplAttributes.Managed)
                             ctorMap.[pcinfo] <- cb
                         | _ -> ()
 
@@ -15676,6 +16068,9 @@ namespace ProviderImplementation.ProvidedTypes
 
                                     pb.SetConstant p.RawDefaultValue
 
+                            // Delegate methods use Runtime implementation; they have no IL body
+                            if isDelegateType then
+                                mb.SetImplementationFlags(MethodImplAttributes.Runtime ||| MethodImplAttributes.Managed)
                             methMap.[pminfo] <- mb
 
                         | _ -> ()
@@ -15690,6 +16085,10 @@ namespace ProviderImplementation.ProvidedTypes
                 | Some ptdT ->
 
                     defineCustomAttrs tb.SetCustomAttribute (ptdT.GetCustomAttributesData())
+
+                    // Delegate types (base = System.MulticastDelegate) use Runtime implementation; their
+                    // constructor and Invoke/BeginInvoke/EndInvoke bodies are synthesised by the CLR.
+                    let isDelegateType = not (isNull ptdT.BaseType) && ptdT.BaseType.FullName = "System.MulticastDelegate"
 
                     // Allow at most one constructor, and use its arguments as the fields of the type
                     let ctors =
@@ -15716,6 +16115,9 @@ namespace ProviderImplementation.ProvidedTypes
 
                         defineCustomAttrs cb.SetCustomAttribute (pcinfo.GetCustomAttributesData())
 
+                        // Delegate constructors have Runtime implementation; the CLR synthesises the body
+                        if isDelegateType then () else
+
                         let ilg = cb.GetILGenerator()
                         let ctorLocals = Dictionary<Var, ILLocalBuilder>()
                         let parameterVars =
@@ -15723,7 +16125,7 @@ namespace ProviderImplementation.ProvidedTypes
                                for p in pcinfo.GetParameters() do
                                     yield Var(p.Name, p.ParameterType) |]
 
-                        let codeGen = CodeGenerator(assemblyMainModule, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, ctorLocals, parameterVars)
+                        let codeGen = CodeGenerator(assemblyMainModule, codeGenPatterns, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, ctorLocals, parameterVars)
 
                         let parameters = [ for v in parameterVars -> Expr.Var v ]
 
@@ -15761,7 +16163,7 @@ namespace ProviderImplementation.ProvidedTypes
 
                         let expr = pc.GetInvokeCode [ ]
                         let ctorLocals = new Dictionary<_, _>()
-                        let codeGen = CodeGenerator(assemblyMainModule, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, ctorLocals, [| |])
+                        let codeGen = CodeGenerator(assemblyMainModule, codeGenPatterns, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, ctorLocals, [| |])
                         codeGen.EmitExpr (ExpectedStackState.Empty, expr)
                         ilg.Emit I_ret
 
@@ -15782,6 +16184,10 @@ namespace ProviderImplementation.ProvidedTypes
                             [ for v in parameterVars -> Expr.Var v ]
 
                         match pminfo.GetInvokeCode with
+                        | _ when isDelegateType ->
+                            // Delegate methods (Invoke, BeginInvoke, EndInvoke) have Runtime implementation;
+                            // the CLR synthesises their bodies. No IL is emitted.
+                            ()
                         | Some _ when ptdT.IsInterface ->
                             failwith "The provided type definition is an interface; therefore, it should not define an implementation for its members."
                         | Some _ when pminfo.IsAbstract ->
@@ -15800,9 +16206,15 @@ namespace ProviderImplementation.ProvidedTypes
 
                             let methLocals = Dictionary<Var, ILLocalBuilder>()
 
-                            let expectedState = if (transType minfo.ReturnType = ILType.Void) then ExpectedStackState.Empty else ExpectedStackState.Value
-                            let codeGen = CodeGenerator(assemblyMainModule, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, methLocals, parameterVars)
+                            let retType = transType minfo.ReturnType
+                            let retVoid = retType = ILType.Void
+                            let retUnit = not retVoid && retType.QualifiedName = (transType (convTypeToTgt typeof<unit>)).QualifiedName
+                            let expectedState = if retVoid || retUnit then ExpectedStackState.Empty else ExpectedStackState.Value
+                            let codeGen = CodeGenerator(assemblyMainModule, codeGenPatterns, genUniqueTypeName, implicitCtorArgsAsFields, convTypeToTgt, transType, transFieldSpec, transMeth, transMethRef, transCtorSpec, ilg, methLocals, parameterVars)
                             codeGen.EmitExpr (expectedState, expr)
+                            // A method whose return type is FSharp.Core Unit must return the (boxed) unit
+                            // value null; a void-returning method must leave the stack empty at ret.
+                            if retUnit then ilg.Emit(I_ldnull)
                             ilg.Emit I_ret
                       | _ -> ()
 

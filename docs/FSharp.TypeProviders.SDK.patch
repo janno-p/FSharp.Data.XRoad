@@ -1,0 +1,63 @@
+diff --git a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
+index ea5508299d57325c56ed5d94c48de87d7ee8a2dd..94fdfe53597079d13513e6643dbb5e55d886b68f 100644
+--- a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
++++ b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
+@@ -1004,10 +1004,7 @@ and ProvidedConstructor(isTgt: bool, attrs: MethodAttributes, parameters: Provid
+     new (parameters, invokeCode) =
+         ProvidedConstructor(false, MethodAttributes.Public ||| MethodAttributes.RTSpecialName ||| MethodAttributes.HideBySig, Array.ofList parameters, invokeCode, None, false, K [| |])
+
+-    member __.IsTypeInitializer
++    new (parameters, methodAttributes, invokeCode) =
++        ProvidedConstructor(false, methodAttributes, Array.ofList parameters, invokeCode, None, false, K [| |])
++
++    member _.IsTypeInitializer
+         with get() = isStatic() && hasFlag attrs MethodAttributes.Private
+         and set(v) =
+             let typeInitializerAttributes = MethodAttributes.Static ||| MethodAttributes.Private
+@@ -1174,14 +1171,12 @@ and ProvidedProperty(isTgt: bool, propertyName: string, attrs: PropertyAttribute
+     let customAttributesImpl = CustomAttributesImpl(isTgt, customAttributesData)
+
+     /// The public constructor for the design-time/source model
+-    new (propertyName, propertyType, ?getterCode, ?setterCode, ?isStatic, ?indexParameters) =
++    new (propertyName, propertyType, ?getterCode, ?setterCode, ?isStatic, ?indexParameters, ?isPrivateSetter) =
+         let isStatic = defaultArg isStatic false
++        let isPrivateSetter = defaultArg isPrivateSetter false
+         let indexParameters = defaultArg indexParameters []
+         let pattrs = (if isStatic then MethodAttributes.Static else enum<MethodAttributes>(0)) ||| MethodAttributes.Public ||| MethodAttributes.SpecialName
+         let getter = getterCode |> Option.map (fun _ -> ProvidedMethod(false, "get_" + propertyName, pattrs, Array.ofList indexParameters, propertyType, getterCode, [], None, K [| |]) :> MethodInfo)
+-        let setter = setterCode |> Option.map (fun _ -> ProvidedMethod(false, "set_" + propertyName, pattrs, [| yield! indexParameters; yield ProvidedParameter(false, "value", propertyType, isOut=Some false, optionalValue=None) |], typeof<Void>, setterCode, [], None, K [| |]) :> MethodInfo)
++        let setterAttrs = (pattrs &&& ~~~MethodAttributes.Public) ||| (if isPrivateSetter then MethodAttributes.Private else MethodAttributes.Public)
++        let setter = setterCode |> Option.map (fun _ -> ProvidedMethod(false, "set_" + propertyName, setterAttrs, [| yield! indexParameters; yield ProvidedParameter(false, "value", propertyType, isOut=Some false, optionalValue=None) |], typeof<Void>, setterCode, [], None, K [| |]) :> MethodInfo)
+         ProvidedProperty(false, propertyName, PropertyAttributes.None, propertyType, isStatic, Option.map K getter, Option.map K setter, Array.ofList indexParameters, K [| |])
+
+     member __.AddXmlDocComputed xmlDocFunction = customAttributesImpl.AddXmlDocComputed xmlDocFunction
+diff --git a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
+index 3ba1a63f9b46834be331ba8367f5f27ab90f6db7..4f6ba40db60519b442848bacbd30907ae7af125f 100644
+--- a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
++++ b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
+@@ -56,7 +56,6 @@ type ProvidedConstructor =
+
+     /// When making a cross-targeting type provider, use this method instead of the ProvidedConstructor constructor from ProvidedTypes
+     new: parameters: ProvidedParameter list * invokeCode: (Expr list -> Expr) -> ProvidedConstructor
++    new: parameters: ProvidedParameter list * MethodAttributes * invokeCode: (Expr list -> Expr) -> ProvidedConstructor
+
+     /// Add a 'Obsolete' attribute to this provided constructor
+     member AddObsoleteAttribute: message: string * ?isError: bool -> unit
+@@ -129,7 +128,7 @@ type ProvidedProperty =
+     inherit PropertyInfo
+
+     /// Create a new provided property. It is not initially associated with any specific provided type definition.
+-    new: propertyName: string * propertyType: Type * ?getterCode: (Expr list -> Expr) * ?setterCode: (Expr list -> Expr) * ?isStatic: bool * ?indexParameters: ProvidedParameter list -> ProvidedProperty
++    new: propertyName: string * propertyType: Type * ?getterCode: (Expr list -> Expr) * ?setterCode: (Expr list -> Expr) * ?isStatic: bool * ?indexParameters: ProvidedParameter list * ?isPrivateSetter: bool -> ProvidedProperty
+
+     /// Add a 'Obsolete' attribute to this provided property
+     member AddObsoleteAttribute: message: string * ?isError: bool -> unit
+@@ -353,8 +352,6 @@ type ProvidedTypeDefinition =
+     /// Add a custom attribute to the provided type definition.
+     member AddCustomAttribute: CustomAttributeData -> unit
+
++    member AttributesRaw: TypeAttributes
++
+     /// Emulate the F# type provider type erasure mechanism to get the
+     /// actual (erased) type. We erase ProvidedTypes to their base type
+     /// and we erase array of provided type to array of base type. In the
