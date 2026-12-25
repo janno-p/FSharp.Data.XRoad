@@ -4,6 +4,9 @@ open FSharp.Data.XRoad
 open FsUnit.Xunit
 open FsUnitTyped
 open System
+open System.IO
+open System.Text
+open System.Xml.Linq
 open Xunit
 
 type ServiceTypes = GenerateTypesFromString<"""
@@ -164,8 +167,24 @@ let ``Generates uri uri constructor for port type`` () =
     service.Uri |> shouldEqual uri
 
 [<Fact>]
-let ``Generates service method`` () =
+let ``Generated operation serializes its request in the SOAP body`` () =
     let service = ServiceTypes.testService.testServicePort()
     let req = ServiceTypes.DefinedTypes.EuXRoadTest.helloService_requestType(name="Mauno")
-    service |> should not' (be Null)
-    req |> should not' (be Null)
+    use message = new MemoryStream()
+    service.RequestReady.Add(fun args ->
+        args.Request.Save(message)
+        // Stop before the generated operation sends the request.
+        raise (OperationCanceledException()))
+
+    Assert.Throws<OperationCanceledException>(fun () -> service.helloService(XRoadHeader(), req) |> ignore)
+    |> ignore
+
+    // Save includes the HTTP headers before the SOAP envelope.
+    let raw = Encoding.UTF8.GetString(message.ToArray())
+    let envelope = XElement.Parse(raw.Substring(raw.IndexOf('<')))
+    let body = envelope.Element(XName.Get("Body", XmlNamespace.SoapEnv))
+    let operation = body.Element(XName.Get("helloService", "http://test.x-road.eu/"))
+    operation.Elements(XName.Get("request")).Elements(XName.Get("name"))
+    |> Seq.map _.Value
+    |> Seq.toList
+    |> shouldEqual ["Mauno"]

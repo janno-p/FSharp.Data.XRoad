@@ -16068,6 +16068,8 @@ namespace ProviderImplementation.ProvidedTypes
 
                                     pb.SetConstant p.RawDefaultValue
 
+                                defineCustomAttrs pb.SetCustomAttribute (p.GetCustomAttributesData())
+
                             // Delegate methods use Runtime implementation; they have no IL body
                             if isDelegateType then
                                 mb.SetImplementationFlags(MethodImplAttributes.Runtime ||| MethodImplAttributes.Managed)
