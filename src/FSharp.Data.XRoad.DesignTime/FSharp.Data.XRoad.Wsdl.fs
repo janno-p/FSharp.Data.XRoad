@@ -63,7 +63,7 @@ module internal Patterns =
     /// From X-Road service protocol: if the message is encoded as MIME container then values of all scalar elements
     /// of the input with type of either `xsd:base64Binary` or `xsd:hexBinary` will be sent as attachments.
     let (|BinaryType|_|) = function
-        | XsdName "hexBinary"
+        | XsdName "hexBinary" -> Some(TypeHint.HexBinary)
         | XsdName "base64Binary"
         | SoapEncName "base64Binary" -> Some(TypeHint.None)
         | WsiName "swaRef" -> Some(TypeHint.SwaRef)

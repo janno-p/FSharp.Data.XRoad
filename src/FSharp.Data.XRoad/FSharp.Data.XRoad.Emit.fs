@@ -201,19 +201,23 @@ let emit' = EmitBuilder()
 
 type Serialization =
     { Root: MethodInfo
+      Attributes: MethodInfo
       Content: MethodInfo }
     with
         static member Create (typ: Type): Serialization =
             { Root = DynamicMethod($"%s{typ.FullName}_Serialize", null, [| typeof<XmlWriter>; typeof<obj>; typeof<SerializerContext> |], true)
+              Attributes = DynamicMethod($"%s{typ.FullName}_SerializeAttributes", null, [| typeof<XmlWriter>; typeof<obj>; typeof<SerializerContext> |], true)
               Content = DynamicMethod($"%s{typ.FullName}_SerializeContent", null, [| typeof<XmlWriter>; typeof<obj>; typeof<SerializerContext> |], true) }
 
 type Deserialization =
     { Root: MethodInfo
+      Attributes: MethodInfo
       Content: MethodInfo
       MatchType: MethodInfo }
     with
         static member Create (typ: Type): Deserialization =
             { Root = DynamicMethod($"%s{typ.FullName}_Deserialize", typeof<obj>, [| typeof<XmlReader>; typeof<SerializerContext> |], true)
+              Attributes = DynamicMethod($"%s{typ.FullName}_DeserializeAttributes", null, [| typeof<XmlReader>; typeof<obj>; typeof<SerializerContext> |], true)
               Content = DynamicMethod($"%s{typ.FullName}_DeserializeContent", null, [| typeof<XmlReader>; typeof<obj>; typeof<int>; typeof<SerializerContext> |], true)
               MatchType = DynamicMethod($"%s{typ.FullName}_MatchType", typeof<bool>, [| typeof<XmlReader> |], true) }
 
@@ -328,11 +332,13 @@ module internal MarkerTypes =
     type TokenString = class end
     type SwaRefAttachment = class end
     type XopAttachment = class end
+    type HexBinary = class end
 
 let getMarkedType typ =
     if typ = typeof<MarkerTypes.TokenString> then typeof<string>
     elif typ = typeof<MarkerTypes.SwaRefAttachment> then typeof<BinaryContent>
     elif typ = typeof<MarkerTypes.XopAttachment> then typeof<BinaryContent>
+    elif typ = typeof<MarkerTypes.HexBinary> then typeof<BinaryContent>
     else typ
 
 let getMarkerType typeHint typ =
@@ -340,17 +346,18 @@ let getMarkerType typeHint typ =
     | TypeHint.Token -> typeof<MarkerTypes.TokenString>
     | TypeHint.SwaRef -> typeof<MarkerTypes.SwaRefAttachment>
     | TypeHint.Xop -> typeof<MarkerTypes.XopAttachment>
+    | TypeHint.HexBinary -> typeof<MarkerTypes.HexBinary>
     | _ -> typ
 
 let safe (name: XName) = if name.NamespaceName = "" then name.LocalName else $"%s{name.NamespaceName}:%s{name.LocalName}"
 
 type PropertyInput = ContentWrapper * string * Type * bool * MethodInfo option * MethodInfo option * MethodInfo option * XRoadElementAttribute * XRoadCollectionAttribute option
 
-let getContentOfType (typeMap: TypeMap) : PropertyInput list =
+let private getPropertiesOfType (chooseAttribute: PropertyInfo -> XRoadElementAttribute option) (typeMap: TypeMap) : PropertyInput list =
     typeMap.Type.GetProperties(BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.DeclaredOnly)
     |> List.ofArray
     |> List.sortBy _.MetadataToken
-    |> List.choose (fun p -> p.GetCustomAttribute<XRoadElementAttribute>() |> Option.ofObj |> Option.map (fun x -> (p, x)))
+    |> List.choose (fun p -> p |> chooseAttribute |> Option.map (fun x -> (p, x)))
     |> List.map
         (fun (p, attr) ->
             let propertyType, isOptionalType, hasValueMethod =
@@ -358,6 +365,15 @@ let getContentOfType (typeMap: TypeMap) : PropertyInput list =
                     p.PropertyType.GenericTypeArguments[0], true, Some(p.PropertyType.GetProperty("HasValue").GetGetMethod())
                 else p.PropertyType, false, None
             Type typeMap, p.Name, propertyType, isOptionalType, hasValueMethod, Some(p.GetGetMethod()), Some(p.GetSetMethod(true)), attr, p.GetCustomAttribute<XRoadCollectionAttribute>() |> Option.ofObj)
+
+let getContentOfType =
+    getPropertiesOfType (fun p -> p.GetCustomAttribute<XRoadElementAttribute>() |> Option.ofObj)
+
+let getAttributesOfType =
+    getPropertiesOfType (fun p ->
+        p.GetCustomAttribute<XRoadAttributeAttribute>()
+        |> Option.ofObj
+        |> Option.map (fun attr -> XRoadElementAttribute(attr.Name, Namespace = attr.Namespace, TypeHint = attr.TypeHint)))
 
 let getContentOfMethod (mi: MethodInfo) : PropertyInput list =
     mi.GetParameters()
@@ -468,6 +484,16 @@ module EmitSerialization =
         nop
     }
 
+    /// Emit type (and its base types) attributes serialization.
+    let rec private emitAttributesSerialization (typeMap: TypeMap) = emit' {
+        merge (match typeMap.BaseType with Some(tm) -> emitAttributesSerialization tm | None -> id)
+        ldarg_0
+        ldarg_1
+        ldarg_2
+        call typeMap.Serialization.Attributes
+        nop
+    }
+
     /// Emit type (and its base types) content serialization.
     let rec private emitContentSerialization (typeMap: TypeMap) = emit' {
         merge (match typeMap.BaseType with Some(tm) -> emitContentSerialization tm | None -> id)
@@ -489,7 +515,7 @@ module EmitSerialization =
     let private emitBodySerialization addType (typeMap: TypeMap) =
         if typeMap.Type.IsAbstract then emitAbstractTypeException typeMap else emit' {
             merge (if addType then emitTypeAttribute typeMap.Name typeMap.Namespace else id)
-             // TODO : Attributes
+            merge (emitAttributesSerialization typeMap)
             merge (emitContentSerialization typeMap)
         }
 
@@ -740,6 +766,30 @@ module EmitSerialization =
         |> List.map (fun property -> emitOptionalFieldSerialization property (emitPropertyContentSerialization (emitPropertyValue property) isEncoded property))
         |> (fun items -> if items.IsEmpty then id else items |> List.reduce (>>))
 
+    /// Emit IL which serializes each property value into corresponding xml attribute.
+    let emitAttributesSerializerMethod (attributes: Property list) =
+        let emitAttribute property =
+            match property with
+            | Individual { Element = Some(name, _, _); TypeMap = typeMap } ->
+                emitOptionalFieldSerialization property (emit' {
+                    merge (emitNotNullableCheck name.LocalName (emitPropertyValue property) property)
+                    ldarg_0
+                    ldstr name.LocalName
+                    ldstr name.NamespaceName
+                    callvirt_expr <@ (null: XmlWriter).WriteStartAttribute("", "") @>
+                    ldarg_0
+                    merge (emitPropertyValue property typeMap.Type)
+                    // Attribute values are always inlined, so multipart context of the message is not used.
+                    newobj_expr <@ SerializerContext() @>
+                    // Attributes cannot specify `xsi:type`, so only the content of generated types is written.
+                    call (match typeMap.Serialization.Content with null -> typeMap.Serialization.Root | mi -> mi)
+                    ldarg_0
+                    callvirt_expr <@ (null: XmlWriter).WriteEndAttribute() @>
+                    nop
+                })
+            | _ -> failwith $"Property of type `%s{property.Type.FullName}` cannot be serialized as attribute of %s{property.Wrapper.Description}."
+        attributes |> List.fold (fun emitter property -> emitter >> emitAttribute property) id
+
 module EmitDeserialization =
     let emitDebug arg = emit' {
         ldstr $"%s{arg}: {{3}}: <{{1}}:{{0}}> [{{2}}]"
@@ -783,6 +833,16 @@ module EmitDeserialization =
         ldarg_0
         callvirt_expr <@ (null: XmlReader).Read() @>
         pop
+    }
+
+    /// Emit type (and its base types) attributes deserialization.
+    let rec private emitAttributesDeserialization (instance: LocalBuilder) (typeMap: TypeMap) = emit' {
+        merge (match typeMap.BaseType with Some(tm) -> emitAttributesDeserialization instance tm | None -> id)
+        ldarg_0
+        ldloc instance
+        ldarg_1
+        call typeMap.Deserialization.Attributes
+        nop
     }
 
     /// Emit type (and its base types) content deserialization.
@@ -841,7 +901,7 @@ module EmitDeserialization =
             newobj (defaultCtorOf typeMap.Type)
             declare_variable (lazy (declareLocal typeMap.Type)) (fun instance -> emit' {
                 stloc instance
-                // TODO : Attributes
+                merge (emitAttributesDeserialization instance typeMap)
                 merge (emitContentDeserialization hasInlineContent (instance, depthVar) typeMap)
                 ldarg_0
                 ldstr typeMap.Name
@@ -952,6 +1012,52 @@ module EmitDeserialization =
             )
         })
     }
+
+    /// Wraps attribute value into element, which allows to use same deserializers for elements and attributes.
+    let createAttributeValueReader (value: string) : XmlReader =
+        let element = XElement(XName.Get("value"), value)
+        let reader = XmlReader.Create(new System.IO.StringReader(element.ToString(SaveOptions.DisableFormatting)))
+        reader.MoveToContent() |> ignore
+        reader
+
+    /// Emit IL which deserializes xml attributes into corresponding property values.
+    let emitAttributesDeserializerMethod (attributes: Property list) =
+        let emitAttribute property =
+            match property with
+            | Individual { Element = Some(name, _, isOptional); TypeMap = typeMap } ->
+                emit' {
+                    ldarg_0
+                    ldstr name.LocalName
+                    ldstr name.NamespaceName
+                    callvirt_expr <@ (null: XmlReader).GetAttribute("", "") @>
+                    declare_variable (lazy declareLocalOf<string>) (fun value -> emit' {
+                        stloc value
+                        define_labels_2 (fun markDeserialize markNext -> emit' {
+                            ldloc value
+                            brtrue markDeserialize
+                            merge (
+                                if isOptional then (emit' { br markNext }) else (emit' {
+                                    ldstr $"Attribute `%s{safe name}` was expected in %s{property.Wrapper.Description}, but it was not found."
+                                    newobj_expr <@ Exception("") @>
+                                    throw
+                                })
+                            )
+                            set_marker markDeserialize
+                            merge (emitPropertyWrapperDeserialization property.Wrapper)
+                            ldloc value
+                            call_expr <@ createAttributeValueReader "" @>
+                            ldarg_2
+                            call typeMap.Deserialization.Root
+                            merge (if typeMap.Type.IsValueType then (emit' { unbox typeMap.Type }) else (emit' { castclass typeMap.Type }))
+                            merge (if isOptional then (emit' { call (optionalSomeMethod.MakeGenericMethod([| typeMap.Type |])) }) else id)
+                            callvirt property.SetMethod.Value
+                            set_marker markNext
+                            nop
+                        })
+                    })
+                }
+            | _ -> failwith $"Property of type `%s{property.Type.FullName}` cannot be deserialized from attribute of %s{property.Wrapper.Description}."
+        attributes |> List.fold (fun emitter property -> emitter >> emitAttribute property) id
 
     let emitArrayItemDeserialization isContent (arrayMap: ArrayMap, listInstance: LocalBuilder, markEnd: Label, stopIfWrongElement) =
         match arrayMap.ItemElement with
@@ -1202,8 +1308,10 @@ let private getProperties (tmf: Type -> TypeMap * exn list) (input: PropertyInpu
 
 let private createUnimplementedSerializers (typeMap: TypeMap) =
     typeMap.Serialization.Root |> defineMethod DefaultImplementations.serializeRoot
+    typeMap.Serialization.Attributes |> defineMethod DefaultImplementations.serializeContent
     typeMap.Serialization.Content |> defineMethod DefaultImplementations.serializeContent
     typeMap.Deserialization.Root |> defineMethod DefaultImplementations.deserializeRoot
+    typeMap.Deserialization.Attributes |> defineMethod DefaultImplementations.deserializeContent
     typeMap.Deserialization.Content |> defineMethod DefaultImplementations.deserializeContent
     typeMap.Deserialization.MatchType |> defineMethod DefaultImplementations.matchType
 
@@ -1246,11 +1354,15 @@ let rec private createDeserializeContentMethodBody (typeMap: TypeMap) (propertie
 
 and createTypeSerializers isEncoded (typeMap: TypeMap) =
     let properties, exns1 = getContentOfType typeMap |> getProperties (getTypeMap isEncoded)
-    let directSubTypes, exns2 = typeMap.Type |> findDirectSubTypes isEncoded
+    let attributes, exns2 = getAttributesOfType typeMap |> getProperties (getTypeMap isEncoded)
+    let directSubTypes, exns3 = typeMap.Type |> findDirectSubTypes isEncoded
 
     // Emit serializers
     typeMap.Serialization.Root
     |> defineMethod (EmitSerialization.emitRootSerializerMethod isEncoded directSubTypes typeMap)
+
+    typeMap.Serialization.Attributes
+    |> defineMethod (emit' { merge (EmitSerialization.emitAttributesSerializerMethod attributes); ret })
 
     typeMap.Serialization.Content
     |> defineMethod (emit' { merge (EmitSerialization.emitContentSerializerMethod isEncoded properties); ret })
@@ -1258,6 +1370,9 @@ and createTypeSerializers isEncoded (typeMap: TypeMap) =
     // Emit deserializers
     typeMap.Deserialization.Root
     |> defineMethod (EmitDeserialization.emitRootDeserializerMethod (match properties with InlineContent _ -> true | _ -> false) directSubTypes typeMap)
+
+    typeMap.Deserialization.Attributes
+    |> defineMethod (emit' { merge (EmitDeserialization.emitAttributesDeserializerMethod attributes); ret })
 
     typeMap.Deserialization.Content
     |> defineMethod (createDeserializeContentMethodBody typeMap properties)
@@ -1273,7 +1388,7 @@ and createTypeSerializers isEncoded (typeMap: TypeMap) =
             }
     )
 
-    exns1 @ exns2
+    exns1 @ exns2 @ exns3
 
 and createChoiceTypeSerializers isEncoded (properties: Property list) (choiceMap: TypeMap) =
     let genSerialization () =
@@ -1608,6 +1723,7 @@ module internal XsdTypes =
     let deserializeBoolean (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsBoolean)
     let deserializeDecimal (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsDecimal)
     let deserializeDouble (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsDouble)
+    let deserializeSingle (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsFloat)
     let deserializeInt32 (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsInt)
     let deserializeInt64 (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context reader.ReadContentAsLong)
     let deserializeBigInteger (reader, context) = readToNextWrapper reader (fun () -> deserializeValue reader context (reader.ReadContentAsDecimal >> BigInteger))
@@ -1618,6 +1734,7 @@ module internal XsdTypes =
     let deserializeNullableBoolean (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeBoolean)
     let deserializeNullableDecimal (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeDecimal)
     let deserializeNullableDouble (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeDouble)
+    let deserializeNullableSingle (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeSingle)
     let deserializeNullableInt32 (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeInt32)
     let deserializeNullableInt64 (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeInt64)
     let deserializeNullableBigInteger (reader, context) = readToNextWrapper reader (fun () -> deserializeNullable reader context deserializeBigInteger)
@@ -1639,7 +1756,7 @@ module internal XsdTypes =
     let deserializeAnyType (reader: XmlReader, _: SerializerContext) =
         readToNextWrapper reader (fun () -> XElement.ReadFrom(reader) :?> XElement)
 
-    let serializeBinaryContent (writer: XmlWriter, value: obj, context: SerializerContext) =
+    let private serializeInlineBinaryContent (writer: XmlWriter) (value: obj) (context: SerializerContext) (fwrite: byte[] * int * int -> unit) =
         match value with
         | null -> writer.WriteAttributeString("nil", XmlNamespace.Xsi, "true")
         | _ ->
@@ -1649,7 +1766,10 @@ module internal XsdTypes =
                 writer.WriteAttributeString("href", $"cid:%s{content.ContentID}")
             else
                 let bytes = (unbox<BinaryContent> value).GetBytes()
-                writer.WriteBase64(bytes, 0, bytes.Length)
+                fwrite(bytes, 0, bytes.Length)
+
+    let serializeBinaryContent (writer: XmlWriter, value, context) = serializeInlineBinaryContent writer value context writer.WriteBase64
+    let serializeHexBinaryContent (writer: XmlWriter, value, context) = serializeInlineBinaryContent writer value context writer.WriteBinHex
 
     let serializeXopBinaryContent(writer: XmlWriter, value: obj, context: SerializerContext) =
         match value with
@@ -1669,7 +1789,7 @@ module internal XsdTypes =
             context.AddAttachment(content.ContentID, content, true)
             writer.WriteString $"cid:%s{content.ContentID}"
 
-    let deserializeBinaryContent (reader: XmlReader, context: SerializerContext) = readToNextWrapper reader (fun () ->
+    let private deserializeInlineBinaryContent (reader: XmlReader) (context: SerializerContext) (fread: byte[] * int * int -> int) = readToNextWrapper reader (fun () ->
         let nilValue = match reader.GetAttribute("nil", XmlNamespace.Xsi) with null -> "" | x -> x
         match nilValue.ToLower() with
         | "true" | "1" -> null
@@ -1682,7 +1802,7 @@ module internal XsdTypes =
                 let buffer = Array.zeroCreate<byte>(bufferSize)
                 use stream = new MemoryStream()
                 let rec readContents() =
-                    let readCount = reader.ReadContentAsBase64(buffer, 0, bufferSize)
+                    let readCount = fread(buffer, 0, bufferSize)
                     if readCount > 0 then stream.Write(buffer, 0, readCount)
                     if readCount = bufferSize then readContents()
                 readContents()
@@ -1691,6 +1811,9 @@ module internal XsdTypes =
                 BinaryContent.Create(stream.ToArray())
             | contentID -> context.GetAttachment(contentID)
     )
+
+    let deserializeBinaryContent (reader: XmlReader, context) = deserializeInlineBinaryContent reader context reader.ReadContentAsBase64
+    let deserializeHexBinaryContent (reader: XmlReader, context) = deserializeInlineBinaryContent reader context reader.ReadContentAsBinHex
 
     let deserializeXopBinaryContent (reader: XmlReader, context: SerializerContext) = readToNextWrapper reader (fun () ->
         let nilValue = match reader.GetAttribute("nil", XmlNamespace.Xsi) with null -> "" | x -> x
@@ -1726,12 +1849,12 @@ module internal XsdTypes =
     )
 
     let private addTypeMap typ ser deser =
-        let typeMap = TypeMap.Create(getMarkedType typ, { Root = deser; Content = null; MatchType = null }, { Root = ser; Content = null }, None)
+        let typeMap = TypeMap.Create(getMarkedType typ, { Root = deser; Attributes = null; Content = null; MatchType = null }, { Root = ser; Attributes = null; Content = null }, None)
         typeMap.IsComplete <- true
         typeMaps.TryAdd(typ, typeMap) |> ignore
 
     let private addBinaryTypeMap typ ser deser =
-        let typeMap = TypeMap.Create(typeof<BinaryContent>, { Root = deser; Content = null; MatchType = null }, { Root = ser; Content = null }, None)
+        let typeMap = TypeMap.Create(typeof<BinaryContent>, { Root = deser; Attributes = null; Content = null; MatchType = null }, { Root = ser; Attributes = null; Content = null }, None)
         typeMap.IsComplete <- true
         typeMaps.TryAdd(typ, typeMap) |> ignore
 
@@ -1744,6 +1867,8 @@ module internal XsdTypes =
         addTypeMap typeof<Nullable<decimal>> (mi <@ serializeNullableDefault(null, null, null) @>) (mi <@ deserializeNullableDecimal(null, null) @>)
         addTypeMap typeof<double> (mi <@ serializeDefault(null, null, null) @>) (mi <@ deserializeDouble(null, null) @>)
         addTypeMap typeof<Nullable<double>> (mi <@ serializeNullableDefault(null, null, null) @>) (mi <@ deserializeNullableDouble(null, null) @>)
+        addTypeMap typeof<single> (mi <@ serializeDefault(null, null, null) @>) (mi <@ deserializeSingle(null, null) @>)
+        addTypeMap typeof<Nullable<single>> (mi <@ serializeNullableDefault(null, null, null) @>) (mi <@ deserializeNullableSingle(null, null) @>)
         addTypeMap typeof<int32> (mi <@ serializeDefault(null, null, null) @>) (mi <@ deserializeInt32(null, null) @>)
         addTypeMap typeof<Nullable<int32>> (mi <@ serializeNullableDefault(null, null, null) @>) (mi <@ deserializeNullableInt32(null, null) @>)
         addTypeMap typeof<int64> (mi <@ serializeDefault(null, null, null) @>) (mi <@ deserializeInt64(null, null) @>)
@@ -1761,6 +1886,7 @@ module internal XsdTypes =
         addTypeMap typeof<MarkerTypes.TokenString> (mi <@ serializeString(null, null, null) @>) (mi <@ deserializeTokenString(null, null) @>)
         addTypeMap typeof<XElement> (mi <@ serializeAnyType(null, null, null) @>) (mi <@ deserializeAnyType(null, null) @>)
         addBinaryTypeMap typeof<BinaryContent> (mi <@ serializeBinaryContent(null, null, null) @>) (mi <@ deserializeBinaryContent(null, null) @>)
+        addBinaryTypeMap typeof<MarkerTypes.HexBinary> (mi <@ serializeHexBinaryContent(null, null, null) @>) (mi <@ deserializeHexBinaryContent(null, null) @>)
         addBinaryTypeMap typeof<MarkerTypes.XopAttachment> (mi <@ serializeXopBinaryContent(null, null, null) @>) (mi <@ deserializeXopBinaryContent(null, null) @>)
         addBinaryTypeMap typeof<MarkerTypes.SwaRefAttachment> (mi <@ serializeSwaRefBinaryContent(null, null, null) @>) (mi <@ deserializeSwaRefBinaryContent(null, null) @>)
 
