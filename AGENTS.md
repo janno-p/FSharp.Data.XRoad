@@ -1,0 +1,18 @@
+## Build and test
+
+- From the root with .NET 11, run `dotnet tool restore` then `dotnet restore`. MSBuild invokes Paket during restore.
+- Declare dependencies in `paket.dependencies` and each consuming project's `paket.references`. The `Tests` group has its own `FSharp.Core` pin.
+- `dotnet test` builds and runs both test projects on `net11.0`, plus `net472` on Windows. `global.json` selects Microsoft.Testing.Platform. Use the full method name because some F# modules reuse test names:
+  ```sh
+  dotnet test --project tests/FSharp.Data.XRoad.Tests --filter-method 'FSharp.Data.XRoad.Serialization.Date.can serialize null date'
+  ```
+- For offline provider tests, follow `FSharp.Data.XRoad.Services.fs` in `tests/FSharp.Data.XRoad.Tests`: inline WSDL in `GenerateTypesFromString` exercises the provider at compile time.
+- Live tests skip when `Host` is blank. Set it in the gitignored `tests/FSharp.Data.XRoad.DesignTime.Tests/appsettings.user.json` to use a security server that supports the `ee-dev` identifiers in `Library.fs`.
+- To check packaging, run `dotnet build -c Release --no-restore` then `dotnet paket pack src/FSharp.Data.XRoad --version 1.0.0-beta000`. The runtime build stages design-time DLLs under `bin/Release/typeproviders/fsharp41/` for `paket.template`.
+
+## Type provider wiring
+
+- `DesignTime` must compile runtime sources directly, except `FSharp.Data.XRoad.Runtime.fs`. The providers use `assemblyReplacementMap` to redirect generated references to `FSharp.Data.XRoad`.
+- `DesignTime.Tests` compiles the same runtime sources plus design-time code through `FSharp.Data.XRoad.Builder.fs`. Mirror shared file additions and compile order in all affected `.fsproj` files.
+- `ProvidedTypes.fsi` and `ProvidedTypes.fs` under `paket-files/` are checked-in SDK sources. Both design-time projects compile them.
+- Trace WSDL generation from `XRoadServiceProvider` through `Schema.ProducerDescription.Load` to `Builder.buildServiceTypeMembers`. `Builder` emits the X-Road attributes that `Emit.getMethodMap` reads to build serializers for `Protocol.XRoadUtil.MakeServiceCall`.
