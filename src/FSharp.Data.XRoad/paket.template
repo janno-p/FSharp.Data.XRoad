@@ -29,7 +29,21 @@ files
     bin/Release/typeproviders/fsharp41/netstandard2.1/*.dll ==> typeproviders/fsharp41/netstandard2.1
     bin/Release/typeproviders/fsharp41/netstandard2.0/*.dll ==> typeproviders/fsharp41/netstandard2.0
     bin/Release/typeproviders/fsharp41/net472/*.dll ==> typeproviders/fsharp41/net472
+    !bin/Release/typeproviders/fsharp41/*/FSharp.Core.dll
 references
     FSharp.Data.XRoad.dll
 dependencies
+    framework: netstandard2.0
     FSharp.Core >= LOCKEDVERSION
+    NodaTime >= LOCKEDVERSION
+    Optional >= LOCKEDVERSION
+    System.Reflection.Emit.ILGeneration >= LOCKEDVERSION
+    System.Reflection.Emit.Lightweight >= LOCKEDVERSION
+    framework: netstandard2.1
+    FSharp.Core >= LOCKEDVERSION
+    NodaTime >= LOCKEDVERSION
+    Optional >= LOCKEDVERSION
+    framework: net472
+    FSharp.Core >= LOCKEDVERSION
+    NodaTime >= LOCKEDVERSION
+    Optional >= LOCKEDVERSION

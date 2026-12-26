@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Contracts/Contracts.fsproj" />
+  <Project Path="App/App.csproj" />
+</Solution>

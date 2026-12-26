@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;netstandard2.1;net472</TargetFrameworks>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Data.XRoad" Version="[$(XRoadVersion)]" />
+    <Compile Include="Contracts.fs" />
+  </ItemGroup>
+</Project>
