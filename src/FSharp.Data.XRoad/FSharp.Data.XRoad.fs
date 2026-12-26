@@ -329,6 +329,11 @@ type MultipartResponse<'TBody> (body: 'TBody, parts: BinaryContent seq) =
     member val Parts = parts |> Seq.toArray with get
 
 module internal Extensions =
+    let readBytes (stream: Stream) =
+        use buffer = new MemoryStream()
+        stream.CopyTo(buffer)
+        buffer.ToArray()
+
     type XmlReader with
         member this.ReadXsiNullAttribute() =
             let nilValue = (this.GetAttribute("nil", XmlNamespace.Xsi) |> Option.ofObj |> Option.defaultValue "").ToLower()
@@ -386,157 +391,78 @@ module internal Extensions =
 module internal MultipartMessage =
     open System.Text
 
-    type private ChunkState = Limit | NewLine | EndOfStream
+    let private multipartInfo (contentType: string) =
+        if String.IsNullOrWhiteSpace(contentType) then None
+        else
+            let mime = Mime.ContentType(contentType)
+            if mime.MediaType.Equals("multipart/related", StringComparison.OrdinalIgnoreCase) then
+                let start = strToOption mime.Parameters["start"] |> Option.map _.Trim('<', '>')
+                strToOption mime.Boundary |> Option.map (fun boundary -> boundary, start)
+            else None
 
-    type private PeekStream(stream: Stream) =
-        let mutable borrow = None : int option
+    let private decode (headers: Map<string, string>) (body: byte[]) offset count =
+        match headers |> Map.tryFind "content-transfer-encoding" |> Option.map _.ToLowerInvariant() with
+        | Some "base64" -> Convert.FromBase64String(Encoding.ASCII.GetString(body, offset, count))
+        | Some ("quoted-printable" | "7bit" | "8bit" | "binary") | None -> Array.sub body offset count
+        | Some encoding -> failwith $"No decoder implemented for content transfer encoding `%s{encoding}`."
 
-        member _.Read() =
-            match borrow with
-            | Some(x) ->
-                borrow <- None
-                x
-            | None -> stream.ReadByte()
+    // Locate MIME lines by byte offset. Only headers and delimiters are text.
+    let private readParts boundary (body: byte[]) =
+        let marker = "--" + boundary
+        let closing = marker + "--"
+        let rec lineEnd offset =
+            if offset >= body.Length then failwith "Unexpected end of multipart message."
+            let cr = Array.IndexOf(body, 13uy, offset)
+            if cr < 0 || cr + 1 = body.Length then body.Length, body.Length
+            elif body[cr + 1] = 10uy then cr, cr + 2
+            else lineEnd (cr + 1)
 
-        member _.Peek() =
-            match borrow with
-            | None ->
-                let x = stream.ReadByte()
-                borrow <- Some(x)
-                x
-            | Some(x) -> x
+        let rec findBoundary offset =
+            let finish, next = lineEnd offset
+            if finish - offset >= marker.Length && body[offset] = 45uy && body[offset + 1] = 45uy then
+                let line = Encoding.ASCII.GetString(body, offset, finish - offset).TrimEnd(' ', '\t')
+                if line = marker then offset, next, false
+                elif line = closing then offset, next, true
+                else findBoundary next
+            else findBoundary next
 
-        member _.Flush() =
-            stream.Flush()
-
-    let private getBoundaryMarker (response: WebResponse) =
-        let parseMultipartContentType (contentType: string) =
-            let parts = contentType.Split([| ';' |], StringSplitOptions.RemoveEmptyEntries)
-                        |> List.ofArray
-                        |> List.map _.Trim()
-            match parts with
-            | "multipart/related" :: parts ->
-                parts |> List.tryFind _.StartsWith("boundary=")
-                      |> Option.map _.Substring(9).Trim('"')
-            | _ -> None
-        response
-        |> Option.ofObj
-        |> Option.map _.ContentType
-        |> Option.bind parseMultipartContentType
-
-    let [<Literal>] private CHUNK_SIZE = 4096
-    let [<Literal>] private CR = 13
-    let [<Literal>] private LF = 10
-
-    let private readChunkOrLine (buffer: byte []) (stream: PeekStream) =
-        let rec addByte pos =
-            if pos >= CHUNK_SIZE then (Limit, pos)
+        let rec readHeaders offset headers =
+            let finish, next = lineEnd offset
+            if finish = offset then headers, next
             else
-                match stream.Read() with
-                | -1 -> (EndOfStream, pos)
-                | byt ->
-                    if byt = CR && stream.Peek() = LF then
-                        stream.Read() |> ignore
-                        (NewLine, pos)
-                    else
-                        buffer[pos] <- Convert.ToByte(byt)
-                        addByte (pos + 1)
-        let result = addByte 0
-        stream.Flush()
-        result
+                let line = Encoding.ASCII.GetString(body, offset, finish - offset)
+                match line.Split([| ':' |], 2) with
+                | [| key; value |] -> readHeaders next (Map.add (key.Trim().ToLowerInvariant()) (value.Trim()) headers)
+                | _ -> readHeaders next headers
 
-    let private readLine stream =
-        let mutable line: byte[] = [||]
-        let buffer = Array.zeroCreate<byte>(CHUNK_SIZE)
-        let rec readChunk () =
-            let state, chunkSize = stream |> readChunkOrLine buffer
-            Array.Resize(&line, line.Length + chunkSize)
-            Array.Copy(buffer, line, chunkSize)
-            match state with
-            | Limit -> readChunk()
-            | EndOfStream
-            | NewLine -> ()
-        readChunk()
-        line
+        let rec readPart offset parts =
+            let headers, start = readHeaders offset Map.empty
+            let finish, next, last = findBoundary start
+            let contentId = headers |> Map.tryFind "content-id" |> Option.map _.Trim('<', '>')
+            // Only the CRLF immediately before the boundary belongs to the delimiter.
+            let bytes = decode headers body start (max 0 (finish - start - 2))
+            let parts = (contentId, bytes) :: parts
+            if last then List.rev parts else readPart next parts
 
-    let private extractMultipartContentHeaders (stream: PeekStream) =
-        let rec getHeaders () = seq {
-            match Encoding.ASCII.GetString(stream |> readLine).Trim() with
-            | null | "" -> ()
-            | line ->
-                let key, value =
-                    match line.Split([| ':' |], 2) with
-                    | [| name |] -> (name, "")
-                    | [| name; content |] -> (name, content)
-                    | _ -> failwith "never"
-                yield (key.Trim().ToLower(), value.Trim())
-                yield! getHeaders() }
-        getHeaders() |> Map.ofSeq
+        let _, start, last = findBoundary 0
+        if last then [] else readPart start []
 
-    let private base64Decoder (encoding: Encoding) (encodedBytes: byte []) =
-        match encodedBytes with
-        | null | [| |] -> [| |]
-        | _ ->
-            let chars = encoding.GetChars(encodedBytes)
-            Convert.FromBase64CharArray(chars, 0, chars.Length)
-
-    let private getDecoder (contentEncoding: string) =
-        match contentEncoding.ToLower() with
-        | "base64" -> Some(base64Decoder)
-        | "quoted-printable" | "7bit" | "8bit" | "binary" -> None
-        | _ -> failwith $"No decoder implemented for content transfer encoding `%s{contentEncoding}`."
-
-    let private startsWith (value: byte []) (buffer: byte []) =
-        let rec compare i =
-            if value[i] <> buffer[i] then false else
-            if i = 0 then true else compare (i - 1)
-        if buffer |> isNull || value |> isNull || value.Length > buffer.Length then false
-        else compare (value.Length - 1)
-
-    let internal read (stream: Stream) (response: WebResponse) : Stream * BinaryContent list =
-        match response |> getBoundaryMarker with
-        | Some(boundaryMarker) ->
-            let stream = PeekStream(stream)
-            let contents = List<string option * MemoryStream>()
-            let isContentMarker = startsWith (Encoding.ASCII.GetBytes $"--%s{boundaryMarker}")
-            let isEndMarker = startsWith (Encoding.ASCII.GetBytes $"--%s{boundaryMarker}--")
-            let buffer = Array.zeroCreate<byte>(CHUNK_SIZE)
-            let rec copyChunk addNewLine encoding (decoder: (Encoding -> byte[] -> byte[]) option) (contentStream: Stream) =
-                let state, size = stream |> readChunkOrLine buffer
-                if buffer |> isEndMarker then false
-                elif buffer |> isContentMarker then true
-                elif state = EndOfStream then failwith "Unexpected end of multipart stream."
-                else
-                    if decoder.IsNone && addNewLine then contentStream.Write([| 13uy; 10uy |], 0, 2)
-                    let decodedBuffer, size = decoder |> Option.fold (fun (buf,_) func -> let buf = buf |> func encoding in (buf,buf.Length)) (buffer,size)
-                    contentStream.Write(decodedBuffer, 0, size)
-                    match state with EndOfStream -> false | _ -> copyChunk (state = NewLine) encoding decoder contentStream
-            let rec parseNextContentPart () =
-                let headers = stream |> extractMultipartContentHeaders
-                let contentId = headers |> Map.tryFind("content-id") |> Option.map _.Trim().Trim('<', '>')
-                let decoder = headers |> Map.tryFind("content-transfer-encoding") |> Option.bind getDecoder
-                let contentStream = new MemoryStream()
-                contents.Add(contentId, contentStream)
-                if copyChunk false Encoding.UTF8 decoder contentStream |> not then ()
-                else parseNextContentPart()
-            let rec parseContent () =
-                let line = stream |> readLine
-                if line |> isEndMarker then ()
-                elif line |> isContentMarker then parseNextContentPart()
-                else parseContent()
-            parseContent()
-            match contents |> Seq.toList with
-            | (_,content)::attachments ->
-                (upcast content, attachments
-                                 |> List.map (fun (name,stream) ->
-                                    use stream = stream
-                                    stream.Position <- 0L
-                                    BinaryContent.Create(name.Value, stream.ToArray())))
-            | _ -> failwith "empty multipart content"
-        | None ->
-            let content = new MemoryStream()
-            stream.CopyTo(content)
-            (upcast content, [])
+    let read contentType (body: byte[]) =
+        match multipartInfo contentType with
+        | Some(boundaryMarker, start) ->
+            let parts = readParts boundaryMarker body
+            let envelope, attachments =
+                match start, parts with
+                | None, (_, content) :: rest -> content, rest
+                | None, [] -> failwith "Empty multipart content."
+                | Some _, _ ->
+                    match parts |> List.partition (fun (id, _) -> id = start) with
+                    | [_, content], rest -> content, rest
+                    | _ -> failwith "Expected one multipart root matching the start parameter."
+            envelope, attachments |> List.map (function
+                | Some id, bytes -> BinaryContent.Create(id, bytes)
+                | None, _ -> failwith "Missing attachment Content-ID.")
+        | None -> body, []
 
 module OptionalHelpers =
     let tryGetValue<'t> (expectedId: int) (id: int) (value: obj) =

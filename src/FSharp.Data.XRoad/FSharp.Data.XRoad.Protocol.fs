@@ -4,7 +4,6 @@ open FSharp.Data.XRoad
 open FSharp.Data.XRoad.Emit
 open FSharp.Data.XRoad.Extensions
 open System
-open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Net.Security
@@ -21,12 +20,8 @@ type internal XRoadFault(faultCode: string, faultString) =
     member val FaultCode = faultCode with get
     member val FaultString = faultString with get
 
-type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoadRequest, methodMap: MethodMap) =
-    let response: WebResponse = request.GetResponse()
-    let stream = new MemoryStream()
-
-    let checkXRoadFault (stream: Stream) =
-        stream.Position <- 0L
+module internal SoapMessage =
+    let private checkXRoadFault (stream: Stream) =
         use reader = XmlReader.Create(stream)
         let doc = XPathDocument(reader)
         let nav = doc.CreateNavigator()
@@ -38,20 +33,9 @@ type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoa
             let nodeToString = Option.ofObj >> Option.map (fun x -> (x: XPathNavigator).InnerXml) >> Option.defaultValue ""
             raise (XRoadFault(faultCode |> nodeToString, faultString |> nodeToString))
 
-    member val Attachments = Dictionary<string, BinaryContent>() with get
-
-    member this.RetrieveMessage() =
-        use responseStream = response.GetResponseStream()
-        responseStream.CopyTo(stream)
-
-        endpoint.TriggerResponseReady(ResponseReadyEventArgs(this, request.Header, request.RequestId, methodMap.ServiceCode, methodMap.ServiceVersion |> Option.defaultValue ""))
-
-        use content =
-            stream.Position <- 0L
-            let contentStream, atts = (stream, response) ||> MultipartMessage.read
-            atts |> List.iter (fun content -> this.Attachments.Add(content.ContentID, content))
-            contentStream
-
+    let deserialize (methodMap: MethodMap) defaultOffset contentType body =
+        let envelope, attachments = MultipartMessage.read contentType body
+        use content = new MemoryStream(envelope, false)
         content |> checkXRoadFault
         content.Position <- 0L
         use reader = XmlReader.Create(content)
@@ -59,91 +43,57 @@ type internal XRoadResponse(endpoint: AbstractEndpointDeclaration, request: XRoa
             failwith "Soap envelope element was not found in response message."
         if not (reader.MoveToElement(1, "Body", XmlNamespace.SoapEnv)) then
             failwith "Soap body element was not found in response message."
-        let context = SerializerContext(DefaultOffset=endpoint.DefaultOffset)
-        this.Attachments |> Seq.iter (fun kvp -> context.AddAttachment(kvp.Key, kvp.Value, false))
+        let context = SerializerContext(DefaultOffset=defaultOffset)
+        for part in attachments do
+            context.AddAttachment(part.ContentID, part, false)
         if not (reader.MoveToElement(2, null, null)) then
             failwith "Soap message has empty payload in response."
         // TODO : validate response wrapper element
         match reader.LocalName, reader.NamespaceURI with
         | "Fault", XmlNamespace.SoapEnv -> failwith $"Request resulted an error: %s{reader.ReadInnerXml()}"
-        | _ -> methodMap.Deserializer.Invoke(reader, context)
+        | _ -> methodMap.Deserializer.Invoke(reader, context), attachments
 
-    interface IXRoadResponse with
-        member _.Save(outputStream: Stream) =
-            let headers = response.Headers.ToByteArray()
-            outputStream.Write(headers, 0, headers.Length)
-            stream.Position <- 0L
-            stream.CopyTo(outputStream)
+    type Request = {
+        RequestId: string
+        ContentType: string
+        Headers: (string * string) list
+        Body: byte[]
+    }
 
-    interface IDisposable with
-        member _.Dispose() =
-            stream.Dispose()
-            (response :> IDisposable).Dispose()
-
-and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: MethodMap, header: XRoadHeader) =
-    let request =
-        let request = WebRequest.Create(endpoint.Uri, Method="POST", ContentType="text/xml; charset=utf-8") |> unbox<HttpWebRequest>
-        request.Headers.Set("SOAPAction", "")
-        if endpoint.AcceptedServerCertificate |> isNull |> not then
-            request.ServerCertificateValidationCallback <-
-                (fun _ cert _ errors -> if errors = SslPolicyErrors.None then true else cert = endpoint.AcceptedServerCertificate)
-        endpoint.AuthenticationCertificates |> Seq.iter (request.ClientCertificates.Add >> ignore)
-        request
-
-    let addNamespace =
-        let mutable i = 0
-        (fun ns (writer: XmlWriter) ->
-            if writer.LookupPrefix(ns) |> isNull then
-                i <- i + 1
-                writer.WriteAttributeString("xmlns", $"ns%d{i}", XmlNamespace.Xmlns, ns))
-
-    let writeContent (stream: Stream) (content: Stream) =
-        let buffer = Array.create 1000 0uy
-        let rec writeChunk() =
-            let bytesRead = content.Read(buffer, 0, 1000)
-            stream.Write(buffer, 0, bytesRead)
-            match bytesRead with 1000 -> writeChunk() | _ -> ()
-        content.Position <- 0L
-        writeChunk()
-
-    let serializeMultipartMessage (context: SerializerContext) (serializeContent: Stream -> unit) (stream: Stream) =
-        if context.Attachments.Count > 0 then
-            let writer = new StreamWriter(stream, NewLine = "\r\n")
-            let boundaryMarker = Guid.NewGuid().ToString()
-            request.ContentType <-
-                if context.IsMtomMessage then $@"multipart/related; type=""application/xop+xml""; start=""<XML-%s{boundaryMarker}>""; start-info=""text/xml""; boundary=""%s{boundaryMarker}"""
-                else $@"multipart/related; type=""text/xml""; start=""<XML-%s{boundaryMarker}>""; boundary=""%s{boundaryMarker}"""
-            request.Headers.Add("MIME-Version", "1.0")
+    let private serializeMultipart (context: SerializerContext) (envelope: MemoryStream) =
+        use stream = new MemoryStream()
+        use writer = new StreamWriter(stream, NewLine = "\r\n")
+        let boundaryMarker = getUUID()
+        let rootId = $"<XML-{boundaryMarker}>"
+        let contentType =
+            if context.IsMtomMessage then $@"multipart/related; type=""application/xop+xml""; start=""{rootId}""; start-info=""text/xml""; boundary=""{boundaryMarker}"""
+            else $@"multipart/related; type=""text/xml""; start=""{rootId}""; boundary=""{boundaryMarker}"""
+        writer.WriteLine()
+        writer.WriteLine("--{0}", boundaryMarker)
+        if context.IsMtomMessage then writer.WriteLine(@"Content-Type: application/xop+xml; charset=UTF-8; type=""text/xml""")
+        else writer.WriteLine("Content-Type: text/xml; charset=UTF-8")
+        writer.WriteLine("Content-Transfer-Encoding: 8bit")
+        writer.WriteLine("Content-ID: {0}", rootId)
+        writer.WriteLine()
+        writer.Flush()
+        envelope.WriteTo(stream)
+        for KeyValue(contentId, part) in context.Attachments do
             writer.WriteLine()
             writer.WriteLine("--{0}", boundaryMarker)
-            if context.IsMtomMessage then writer.WriteLine(@"Content-Type: application/xop+xml; charset=UTF-8; type=""text/xml""")
-            else writer.WriteLine("Content-Type: text/xml; charset=UTF-8")
-            writer.WriteLine("Content-Transfer-Encoding: 8bit")
-            writer.WriteLine("Content-ID: <XML-{0}>", boundaryMarker)
+            writer.WriteLine("Content-Disposition: attachment; filename=notAnswering")
+            writer.WriteLine("Content-Type: application/octet-stream")
+            writer.WriteLine("Content-Transfer-Encoding: binary")
+            writer.WriteLine("Content-ID: <{0}>", contentId)
             writer.WriteLine()
             writer.Flush()
-            stream |> serializeContent
-            context.Attachments
-            |> Seq.iter (fun kvp ->
-                writer.WriteLine()
-                writer.WriteLine("--{0}", boundaryMarker)
-                writer.WriteLine("Content-Disposition: attachment; filename=notAnswering")
-                writer.WriteLine("Content-Type: application/octet-stream")
-                writer.WriteLine("Content-Transfer-Encoding: binary")
-                writer.WriteLine("Content-ID: <{0}>", kvp.Key)
-                writer.WriteLine()
-                writer.Flush()
-                use contentStream = kvp.Value.OpenStream()
-                writeContent stream contentStream
-                writer.WriteLine())
-            writer.WriteLine("--{0}--", boundaryMarker)
-            writer.Flush()
-        else stream |> serializeContent
+            use contentStream = part.OpenStream()
+            contentStream.CopyTo(stream)
+        writer.WriteLine()
+        writer.WriteLine("--{0}--", boundaryMarker)
+        writer.Flush()
+        contentType, stream.ToArray()
 
-    let serializeMessage (context: SerializerContext) (content: Stream) =
-        serializeMultipartMessage context (fun s -> writeContent s content)
-
-    let writeStringHeader req ns (writer: XmlWriter) value name =
+    let private writeStringHeader (methodMap: MethodMap) req ns (writer: XmlWriter) value name =
         if req |> Array.exists ((=) name) || value |> String.IsNullOrEmpty |> not then
             writer.WriteStartElement(name, ns)
             if methodMap.Request.IsEncoded then
@@ -154,7 +104,7 @@ and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: Meth
                 writer.WriteValue(value)
             writer.WriteEndElement()
 
-    let writeClientHeader (value: XRoadMemberIdentifier) req (writer: XmlWriter) =
+    let private writeClientHeader (value: XRoadMemberIdentifier) req (writer: XmlWriter) =
         if req |> Array.exists ((=) "client") || not (value |> isNull) then
             writer.WriteStartElement("client", XmlNamespace.XRoad)
             if not (value |> isNull) then
@@ -179,7 +129,7 @@ and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: Meth
                     writer.WriteEndElement()
             writer.WriteEndElement()
 
-    let writeServiceHeader (value: XRoadMemberIdentifier) req (writer: XmlWriter) =
+    let private writeServiceHeader (methodMap: MethodMap) (value: XRoadMemberIdentifier) req (writer: XmlWriter) =
         if req |> Array.exists ((=) "service") || not (value |> isNull) then
             writer.WriteStartElement("service", XmlNamespace.XRoad)
             if not (value |> isNull) then
@@ -214,29 +164,27 @@ and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: Meth
                 | None -> ()
             writer.WriteEndElement()
 
-    let writeXRoadHeader (id: string) (header: XRoadHeader) (writer: XmlWriter) =
-        methodMap.RequiredHeaders.Keys |> Seq.iter (fun ns -> writer |> addNamespace ns)
+    let private writeXRoadHeader (methodMap: MethodMap) (id: string) (header: XRoadHeader) (writer: XmlWriter) =
+        methodMap.RequiredHeaders.Keys |> Seq.iteri (fun i ns ->
+            if writer.LookupPrefix(ns) |> isNull then
+                writer.WriteAttributeString("xmlns", $"ns{i + 1}", XmlNamespace.Xmlns, ns))
         let requiredHeaders = match methodMap.RequiredHeaders.TryGetValue(XmlNamespace.XRoad) with true, xs -> xs | _ -> [||]
-        let writeStringHeader' = writeStringHeader requiredHeaders XmlNamespace.XRoad writer
+        let writeStringHeader' = writeStringHeader methodMap requiredHeaders XmlNamespace.XRoad writer
         if writer.LookupPrefix(XmlNamespace.XRoadIdentifiers) |> isNull then
             writer.WriteAttributeString("xmlns", "id", XmlNamespace.Xmlns, XmlNamespace.XRoadIdentifiers)
         writer |> writeClientHeader header.Client requiredHeaders
-        writer |> writeServiceHeader header.Producer requiredHeaders
+        writer |> writeServiceHeader methodMap header.Producer requiredHeaders
         writeStringHeader' id "id"
         writeStringHeader' header.UserId "userId"
         writeStringHeader' header.Issue "issue"
         writeStringHeader' header.ProtocolVersion "protocolVersion"
         header.Unresolved |> Seq.iter _.WriteTo(writer)
 
-    let stream = new MemoryStream() :> Stream
-
-    member val RequestId = if String.IsNullOrWhiteSpace(header.Id) then getUUID() else header.Id with get
-    member val Header = header with get
-
-    member this.CreateMessage(args) =
+    let serialize (methodMap: MethodMap) defaultOffset (header: XRoadHeader) args =
+        let requestId = if String.IsNullOrWhiteSpace(header.Id) then getUUID() else header.Id
         use content = new MemoryStream()
         use sw = new StreamWriter(content)
-        let context = SerializerContext(DefaultOffset=endpoint.DefaultOffset, IsMultipart = methodMap.Request.IsMultipart)
+        let context = SerializerContext(DefaultOffset=defaultOffset, IsMultipart = methodMap.Request.IsMultipart)
         use writer = XmlWriter.Create(sw)
         writer.WriteStartDocument()
         writer.WriteStartElement("soapenv", "Envelope", XmlNamespace.SoapEnv)
@@ -248,45 +196,64 @@ and internal XRoadRequest(endpoint: AbstractEndpointDeclaration, methodMap: Meth
             writer.WriteAttributeString("xmlns", "xsd", XmlNamespace.Xmlns, XmlNamespace.Xsd)
             writer.WriteAttributeString("encodingStyle", XmlNamespace.SoapEnv, XmlNamespace.SoapEnc)
         writer.WriteStartElement("Header", XmlNamespace.SoapEnv)
-        writer |> writeXRoadHeader this.RequestId header
+        writer |> writeXRoadHeader methodMap requestId header
         writer.WriteEndElement()
         writer.WriteStartElement("Body", XmlNamespace.SoapEnv)
         methodMap.Serializer.Invoke(writer, args, context)
         writer.WriteEndElement()
         writer.WriteEndDocument()
         writer.Flush()
-        (content, stream) ||> serializeMessage context
-        endpoint.TriggerRequestReady(RequestReadyEventArgs(this, header, this.RequestId, methodMap.ServiceCode, methodMap.ServiceVersion |> Option.defaultValue ""))
+        let multipart = context.Attachments.Count > 0
+        let contentType, body =
+            if multipart then serializeMultipart context content
+            else "text/xml; charset=utf-8", content.ToArray()
+        { RequestId = requestId
+          ContentType = contentType
+          Headers = [ "SOAPAction", ""; if multipart then "MIME-Version", "1.0" ]
+          Body = body }
 
-    member _.SendMessage() =
-        stream.Position <- 0L
-        use networkStream = request.GetRequestStream()
-        stream.CopyTo(networkStream)
+module private WebRequestTransport =
+    let private save (headers: WebHeaderCollection) (body: byte[]) (output: Stream) =
+        let bytes = headers.ToByteArray()
+        output.Write(bytes, 0, bytes.Length)
+        output.Write(body, 0, body.Length)
 
-    member _.GetResponse() =
-        request.GetResponse()
+    let send (endpoint: AbstractEndpointDeclaration) (methodMap: MethodMap) header (message: SoapMessage.Request) =
+        let request = WebRequest.Create(endpoint.Uri, Method="POST", ContentType=message.ContentType) |> unbox<HttpWebRequest>
+        for name, value in message.Headers do
+            request.Headers.Set(name, value)
+        if endpoint.AcceptedServerCertificate |> isNull |> not then
+            request.ServerCertificateValidationCallback <-
+                (fun _ cert _ errors -> if errors = SslPolicyErrors.None then true else cert = endpoint.AcceptedServerCertificate)
+        endpoint.AuthenticationCertificates |> Seq.iter (request.ClientCertificates.Add >> ignore)
 
-    interface IXRoadRequest with
-        member _.Save(outputStream: Stream) =
-            let headers = request.Headers.ToByteArray()
-            outputStream.Write(headers, 0, headers.Length)
-            stream.Position <- 0L
-            stream.CopyTo(outputStream)
-        member _.HttpWebRequest with get() = request
+        let version = methodMap.ServiceVersion |> Option.defaultValue ""
+        let outgoing =
+            { new IXRoadRequest with
+                member _.HttpWebRequest = request
+                member _.Save(output) = save request.Headers message.Body output }
+        endpoint.TriggerRequestReady(RequestReadyEventArgs(outgoing, header, message.RequestId, methodMap.ServiceCode, version))
+        do
+            use stream = request.GetRequestStream()
+            stream.Write(message.Body, 0, message.Body.Length)
 
-    interface IDisposable with
-        member _.Dispose() =
-            stream.Dispose()
+        use response = request.GetResponse()
+        use stream = response.GetResponseStream()
+        let body = readBytes stream
+        let headers = response.Headers
+        let incoming =
+            { new IXRoadResponse with
+                member _.Save(output) = save headers body output }
+        endpoint.TriggerResponseReady(ResponseReadyEventArgs(incoming, header, message.RequestId, methodMap.ServiceCode, version))
+        response.ContentType, body
 
 type public XRoadUtil =
     static member MakeServiceCall(endpoint: AbstractEndpointDeclaration, methodName: string, header: XRoadHeader, args: obj[]) =
         let serviceMethod = endpoint.GetType().GetMethod(methodName, BindingFlags.Instance ||| BindingFlags.DeclaredOnly ||| BindingFlags.NonPublic ||| BindingFlags.Public)
         let serviceMethodMap = getMethodMap serviceMethod
-        use request = new XRoadRequest(endpoint, serviceMethodMap, header)
-        request.CreateMessage(args)
-        request.SendMessage()
-        use response = new XRoadResponse(endpoint, request, serviceMethodMap)
-        let result = response.RetrieveMessage()
+        let message = SoapMessage.serialize serviceMethodMap endpoint.DefaultOffset header args
+        let contentType, body = WebRequestTransport.send endpoint serviceMethodMap header message
+        let result, attachments = SoapMessage.deserialize serviceMethodMap endpoint.DefaultOffset contentType body
         if serviceMethod.ReturnType.IsGenericType && serviceMethod.ReturnType.GetGenericTypeDefinition() = typedefof<MultipartResponse<_>> then
-            Activator.CreateInstance(serviceMethod.ReturnType, [| box result; response.Attachments |> Seq.map _.Value |> box |])
+            Activator.CreateInstance(serviceMethod.ReturnType, [| box result; box attachments |])
         else result

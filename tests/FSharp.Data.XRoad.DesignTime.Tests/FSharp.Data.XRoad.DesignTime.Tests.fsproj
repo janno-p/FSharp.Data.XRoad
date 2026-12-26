@@ -25,6 +25,7 @@
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Http.fs" />
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Schema.fs" />
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Builder.fs" />
+    <Compile Include="..\SoapServer.fs" />
     <Compile Include="Common.fs" />
     <Compile Include="Library.fs" />
     <None Include="paket.references" />

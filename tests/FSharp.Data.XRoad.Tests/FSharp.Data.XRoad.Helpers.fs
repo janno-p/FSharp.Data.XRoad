@@ -6,6 +6,7 @@ open FsUnit.Xunit
 open FsUnitTyped
 open System
 open System.IO
+open System.Net.Http
 open System.Reflection
 open System.Text
 open System.Xml
@@ -49,3 +50,18 @@ module internal Helpers =
         use reader = XmlReader.Create(textReader)
         while reader.Read() && not (reader.NodeType = XmlNodeType.Element && reader.Depth = 1) do ()
         map.Deserializer.Invoke(reader, context)
+
+    let serializeRequest (serviceType: Type) nm header args =
+        let map = serviceType.GetMethod(nm) |> getMethodMap
+        let message = Protocol.SoapMessage.serialize map NodaTime.Offset.Zero header args
+        let request = new HttpRequestMessage(HttpMethod.Post, "http://localhost/")
+        request.Content <- new ByteArrayContent(message.Body)
+        request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse(message.ContentType)
+        for name, value in message.Headers do
+            request.Headers.Add(name, value)
+        request
+
+    let deserializeResponse (serviceType: Type) nm (content: HttpContent) =
+        let map = serviceType.GetMethod(nm) |> getMethodMap
+        let body = content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        Protocol.SoapMessage.deserialize map NodaTime.Offset.Zero (content.Headers.ContentType.ToString()) body

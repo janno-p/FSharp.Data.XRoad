@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net472'" />
     <ProjectReference Include="..\..\src\FSharp.Data.XRoad\FSharp.Data.XRoad.fsproj">
       <Name>FSharp.Data.XRoad</Name>
       <Project>{7e90d6ce-a10b-4858-a5bc-41df7250cbca}</Project>
@@ -17,6 +18,7 @@
 
   <ItemGroup>
     <None Include="app.config" />
+    <Compile Include="..\SoapServer.fs" />
     <Compile Include="FSharp.Data.XRoad.Helpers.fs" />
     <Compile Include="FSharp.Data.XRoad.ComplexTypes.fs" />
     <Compile Include="FSharp.Data.XRoad.Elements.fs" />

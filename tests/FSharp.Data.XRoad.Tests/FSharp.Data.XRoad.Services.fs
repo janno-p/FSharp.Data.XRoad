@@ -121,6 +121,7 @@ type ServiceTypes = GenerateTypesFromString<"""
         <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http" />
         <wsdl:operation name="wrapped">
             <soap:operation soapAction="" style="document" />
+            <xrd:version>v2</xrd:version>
             <wsdl:input><soap:body parts="body" use="literal"/></wsdl:input>
             <wsdl:output><soap:body parts="body" use="literal"/></wsdl:output>
         </wsdl:operation>
@@ -234,3 +235,87 @@ let ``Generated operation serializes its request in the SOAP body`` () =
     |> Seq.map _.Value
     |> Seq.toList
     |> shouldEqual ["Mauno"]
+
+let private save (write: Stream -> unit) =
+    use copy = new MemoryStream()
+    write copy
+    Assert.True(copy.CanWrite)
+    copy.ToArray()
+
+[<Fact>]
+let ``Can save a generated service call twice and cancel before transmission`` () =
+    let service = ServiceTypes.testService.testServicePort()
+    let header =
+        XRoadHeader(
+            Client = XRoadMemberIdentifier("EE", "GOV", "123", "client"),
+            Producer = XRoadMemberIdentifier("EE", "GOV", "456", "registry"),
+            ProtocolVersion = "4.0")
+    let mutable messageId = ""
+    let mutable message = [||]
+    service.RequestReady.Add(fun args ->
+        Assert.Same(header, args.Header)
+        args.ServiceCode |> shouldEqual "wrapped"
+        args.ServiceVersion |> shouldEqual "v2"
+        Assert.False(String.IsNullOrWhiteSpace(args.RequestId))
+        messageId <- args.RequestId
+        message <- save args.Request.Save
+        save args.Request.Save |> shouldEqual message
+        raise (OperationCanceledException()))
+
+    Assert.Throws<OperationCanceledException>(fun () ->
+        service.wrapped(header, "first", 2, "last", Optional.Option.None<_>(), Optional.Option.None<_>()) |> ignore)
+    |> ignore
+
+    let raw = Encoding.UTF8.GetString(message)
+    let separator = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal)
+    let headers = raw.Substring(0, separator)
+    Assert.Contains("Content-Type: text/xml; charset=utf-8", headers)
+    Assert.Contains("SOAPAction:", headers)
+    let soap = XNamespace.Get("http://schemas.xmlsoap.org/soap/envelope/")
+    let xrd = XNamespace.Get("http://x-road.eu/xsd/xroad.xsd")
+    let identifier = XNamespace.Get("http://x-road.eu/xsd/identifiers")
+    let envelope = XElement.Parse(raw.Substring(separator + 4))
+    envelope.Name |> shouldEqual (soap + "Envelope")
+    let soapHeader = envelope.Element(soap + "Header")
+    soapHeader.Element(xrd + "id").Value |> shouldEqual messageId
+    soapHeader.Element(xrd + "protocolVersion").Value |> shouldEqual "4.0"
+    soapHeader.Element(xrd + "client").Element(identifier + "subsystemCode").Value |> shouldEqual "client"
+    let target = soapHeader.Element(xrd + "service")
+    target.Element(identifier + "subsystemCode").Value |> shouldEqual "registry"
+    target.Element(identifier + "serviceCode").Value |> shouldEqual "wrapped"
+    target.Element(identifier + "serviceVersion").Value |> shouldEqual "v2"
+    let operation = envelope.Element(soap + "Body").Elements() |> Seq.exactlyOne
+    operation.Name |> shouldEqual (XName.Get("wrapped", "http://test.x-road.eu/"))
+    operation.Elements()
+    |> Seq.map (fun x -> x.Name, x.Value)
+    |> Seq.toList
+    |> shouldEqual [XName.Get("value"), "first"; XName.Get("count"), "2"; XName.Get("value"), "last"]
+
+[<Fact>]
+let ``Saving both messages leaves the SOAP request and response usable`` () =
+    let response = """<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+        <soap:Body><t:helloServiceResponse xmlns:t="http://test.x-road.eu/">
+            <request><name>Mauno</name></request>
+            <response><message>Tere, Mauno!</message></response>
+        </t:helloServiceResponse></soap:Body>
+    </soap:Envelope>"""
+    let mutable savedRequest = ""
+    let mutable savedResponse = ""
+    let call (uri: Uri) =
+        let service = ServiceTypes.testService.testServicePort(uri)
+        service.RequestReady.Add(fun args ->
+            savedRequest <- Encoding.UTF8.GetString(save args.Request.Save))
+        service.ResponseReady.Add(fun args ->
+            args.RequestId |> shouldEqual "call-1"
+            let first = save args.Response.Save
+            save args.Response.Save |> shouldEqual first
+            savedResponse <- Encoding.UTF8.GetString(first))
+        let req = ServiceTypes.DefinedTypes.EuXRoadTest.helloService_requestType(name="Mauno")
+        service.helloService(XRoadHeader(Id = "call-1"), req)
+
+    let result, sent = SoapServer.reply "text/xml; charset=utf-8" (Encoding.UTF8.GetBytes(response)) call
+    result.response.message |> shouldEqual "Tere, Mauno!"
+    Assert.Contains("<name>Mauno</name>", savedRequest)
+    Assert.EndsWith("\r\n\r\n" + Encoding.UTF8.GetString(sent), savedRequest)
+    Assert.Contains("Content-Type: text/xml; charset=utf-8", savedResponse)
+    Assert.EndsWith("\r\n\r\n" + response, savedResponse)
