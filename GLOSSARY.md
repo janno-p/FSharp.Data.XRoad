@@ -120,6 +120,15 @@ An element that the sender can omit from a message. The **XML schema** marks it 
 **Nillable element**:
 An element that can appear with `xsi:nil="true"` to indicate that it has no value. A required element can be nillable.
 
+**Omitted element**:
+An element that the sender leaves out of a particular message. For example, if `score` is an **Optional element**, `<request/>` omits it.
+
+**Nil element**:
+A **Nillable element** that the sender includes without a value, as in `<request><score xsi:nil="true"/></request>`. If `score` is also an **Optional element**, the sender can omit it, send it as nil, or supply a value such as `0`.
+
+**Absent UTC offset**:
+The sender supplies a date or time in the **SOAP body** without `Z` or a numeric offset. For example, `2026-07-01T09:00:00` leaves the offset unspecified, while `2026-07-01T09:00:00Z` specifies UTC.
+
 **Multipart message**:
 A request or response with the SOAP envelope in one MIME part and each **Attachment** in a separate part.
 
