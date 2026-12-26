@@ -51,8 +51,8 @@ module internal Helpers =
         while reader.Read() && not (reader.NodeType = XmlNodeType.Element && reader.Depth = 1) do ()
         map.Deserializer.Invoke(reader, context)
 
-    let serializeRequest (serviceType: Type) nm header args =
-        let map = serviceType.GetMethod(nm) |> getMethodMap
+    let serializeRequest (serviceType: Type) methodName header args =
+        let map = serviceType.GetMethod(methodName) |> getMethodMap
         let message = Protocol.SoapMessage.serialize map NodaTime.Offset.Zero header args
         let request = new HttpRequestMessage(HttpMethod.Post, "http://localhost/")
         request.Content <- new ByteArrayContent(message.Body)
@@ -61,7 +61,14 @@ module internal Helpers =
             request.Headers.Add(name, value)
         request
 
-    let deserializeResponse (serviceType: Type) nm (content: HttpContent) =
-        let map = serviceType.GetMethod(nm) |> getMethodMap
-        let body = content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-        Protocol.SoapMessage.deserialize map NodaTime.Offset.Zero (content.Headers.ContentType.ToString()) body
+    let deserializeResponse (serviceType: Type) methodName (content: HttpContent) = task {
+        let map = serviceType.GetMethod(methodName) |> getMethodMap
+        let! body = content.ReadAsByteArrayAsync()
+        return Protocol.SoapMessage.deserialize map NodaTime.Offset.Zero (content.Headers.ContentType.ToString()) body
+    }
+
+    let callWithHttpClient (client: HttpClient) serviceType methodName header args = task {
+        use request = serializeRequest serviceType methodName header args
+        use! response = client.SendAsync(request)
+        return! deserializeResponse serviceType methodName response.Content
+    }

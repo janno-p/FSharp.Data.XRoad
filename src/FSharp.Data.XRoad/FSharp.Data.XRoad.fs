@@ -394,10 +394,22 @@ module internal MultipartMessage =
     let private multipartInfo (contentType: string) =
         if String.IsNullOrWhiteSpace(contentType) then None
         else
-            let mime = Mime.ContentType(contentType)
-            if mime.MediaType.Equals("multipart/related", StringComparison.OrdinalIgnoreCase) then
-                let start = strToOption mime.Parameters["start"] |> Option.map _.Trim('<', '>')
-                strToOption mime.Boundary |> Option.map (fun boundary -> boundary, start)
+            let mediaType, boundary, start =
+                try
+                    let mime = Mime.ContentType(contentType)
+                    mime.MediaType, strToOption mime.Boundary, strToOption mime.Parameters["start"]
+                with :? FormatException ->
+                    // Legacy responses can have unquoted parameters such as type=text/xml.
+                    let fields = contentType.Split(';')
+                    let parameter name =
+                        fields |> Array.tryPick (fun field ->
+                            match field.Split([| '=' |], 2) with
+                            | [| key; value |] when key.Trim().Equals(name, StringComparison.OrdinalIgnoreCase) ->
+                                strToOption (value.Trim().Trim('"'))
+                            | _ -> None)
+                    fields[0].Trim(), parameter "boundary", parameter "start"
+            if mediaType.Equals("multipart/related", StringComparison.OrdinalIgnoreCase) then
+                boundary |> Option.map (fun value -> value, start |> Option.map _.Trim('<', '>'))
             else None
 
     let private decode (headers: Map<string, string>) (body: byte[]) offset count =

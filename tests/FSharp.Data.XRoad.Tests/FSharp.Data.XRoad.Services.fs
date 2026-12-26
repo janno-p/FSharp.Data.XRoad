@@ -5,6 +5,7 @@ open FsUnit.Xunit
 open FsUnitTyped
 open System
 open System.IO
+open System.Net.Http
 open System.Text
 open System.Xml.Linq
 open Xunit
@@ -243,7 +244,7 @@ let private save (write: Stream -> unit) =
     copy.ToArray()
 
 [<Fact>]
-let ``Can save a generated service call twice and cancel before transmission`` () =
+let ``Can save a generated SOAP request twice and cancel before transmission`` () =
     let service = ServiceTypes.testService.testServicePort()
     let header =
         XRoadHeader(
@@ -292,7 +293,7 @@ let ``Can save a generated service call twice and cancel before transmission`` (
     |> shouldEqual [XName.Get("value"), "first"; XName.Get("count"), "2"; XName.Get("value"), "last"]
 
 [<Fact>]
-let ``Saving both messages leaves the SOAP request and response usable`` () =
+let ``Saving both messages preserves the same SOAP exchange across HTTP transports`` () = task {
     let response = """<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
         <soap:Body><t:helloServiceResponse xmlns:t="http://test.x-road.eu/">
             <request><name>Mauno</name></request>
@@ -301,6 +302,8 @@ let ``Saving both messages leaves the SOAP request and response usable`` () =
     </soap:Envelope>"""
     let mutable savedRequest = ""
     let mutable savedResponse = ""
+    let header = XRoadHeader(Id = "call-1")
+    let req = ServiceTypes.DefinedTypes.EuXRoadTest.helloService_requestType(name="Mauno")
     let call (uri: Uri) =
         let service = ServiceTypes.testService.testServicePort(uri)
         service.RequestReady.Add(fun args ->
@@ -310,8 +313,7 @@ let ``Saving both messages leaves the SOAP request and response usable`` () =
             let first = save args.Response.Save
             save args.Response.Save |> shouldEqual first
             savedResponse <- Encoding.UTF8.GetString(first))
-        let req = ServiceTypes.DefinedTypes.EuXRoadTest.helloService_requestType(name="Mauno")
-        service.helloService(XRoadHeader(Id = "call-1"), req)
+        service.helloService(header, req)
 
     let result, sent = SoapServer.reply "text/xml; charset=utf-8" (Encoding.UTF8.GetBytes(response)) call
     result.response.message |> shouldEqual "Tere, Mauno!"
@@ -319,3 +321,17 @@ let ``Saving both messages leaves the SOAP request and response usable`` () =
     Assert.EndsWith("\r\n\r\n" + Encoding.UTF8.GetString(sent), savedRequest)
     Assert.Contains("Content-Type: text/xml; charset=utf-8", savedResponse)
     Assert.EndsWith("\r\n\r\n" + response, savedResponse)
+
+    let handler =
+        { new HttpMessageHandler() with
+            override _.SendAsync(request, _) = task {
+                let! body = request.Content.ReadAsByteArrayAsync()
+                body |> shouldEqual sent
+                request.Content.Headers.ContentType.ToString() |> shouldEqual "text/xml; charset=utf-8"
+                return new HttpResponseMessage(Content = new StringContent(response, Encoding.UTF8, "text/xml"))
+            } }
+    use client = new HttpClient(handler)
+    let port = typeof<ServiceTypes.testService.testServicePort>
+    let! otherResult, _ = callWithHttpClient client port "helloService" header [| req |]
+    Assert.Equivalent(result, otherResult)
+}

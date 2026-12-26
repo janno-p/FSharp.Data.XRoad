@@ -54,7 +54,10 @@ module internal SoapMessage =
         | _ -> methodMap.Deserializer.Invoke(reader, context), attachments
 
     type Request = {
-        RequestId: string
+        XRoadHeader: XRoadHeader
+        MessageId: string
+        ServiceCode: string
+        ServiceVersion: string
         ContentType: string
         Headers: (string * string) list
         Body: byte[]
@@ -65,13 +68,16 @@ module internal SoapMessage =
         use writer = new StreamWriter(stream, NewLine = "\r\n")
         let boundaryMarker = getUUID()
         let rootId = $"<XML-{boundaryMarker}>"
-        let contentType =
-            if context.IsMtomMessage then $@"multipart/related; type=""application/xop+xml""; start=""{rootId}""; start-info=""text/xml""; boundary=""{boundaryMarker}"""
-            else $@"multipart/related; type=""text/xml""; start=""{rootId}""; boundary=""{boundaryMarker}"""
+        let contentType, rootType =
+            if context.IsMtomMessage then
+                $@"multipart/related; type=""application/xop+xml""; start=""{rootId}""; start-info=""text/xml""; boundary=""{boundaryMarker}""",
+                @"application/xop+xml; charset=UTF-8; type=""text/xml"""
+            else
+                $@"multipart/related; type=""text/xml""; start=""{rootId}""; boundary=""{boundaryMarker}""",
+                "text/xml; charset=UTF-8"
         writer.WriteLine()
         writer.WriteLine("--{0}", boundaryMarker)
-        if context.IsMtomMessage then writer.WriteLine(@"Content-Type: application/xop+xml; charset=UTF-8; type=""text/xml""")
-        else writer.WriteLine("Content-Type: text/xml; charset=UTF-8")
+        writer.WriteLine("Content-Type: {0}", rootType)
         writer.WriteLine("Content-Transfer-Encoding: 8bit")
         writer.WriteLine("Content-ID: {0}", rootId)
         writer.WriteLine()
@@ -181,7 +187,7 @@ module internal SoapMessage =
         header.Unresolved |> Seq.iter _.WriteTo(writer)
 
     let serialize (methodMap: MethodMap) defaultOffset (header: XRoadHeader) args =
-        let requestId = if String.IsNullOrWhiteSpace(header.Id) then getUUID() else header.Id
+        let messageId = if String.IsNullOrWhiteSpace(header.Id) then getUUID() else header.Id
         use content = new MemoryStream()
         use sw = new StreamWriter(content)
         let context = SerializerContext(DefaultOffset=defaultOffset, IsMultipart = methodMap.Request.IsMultipart)
@@ -196,7 +202,7 @@ module internal SoapMessage =
             writer.WriteAttributeString("xmlns", "xsd", XmlNamespace.Xmlns, XmlNamespace.Xsd)
             writer.WriteAttributeString("encodingStyle", XmlNamespace.SoapEnv, XmlNamespace.SoapEnc)
         writer.WriteStartElement("Header", XmlNamespace.SoapEnv)
-        writer |> writeXRoadHeader methodMap requestId header
+        writer |> writeXRoadHeader methodMap messageId header
         writer.WriteEndElement()
         writer.WriteStartElement("Body", XmlNamespace.SoapEnv)
         methodMap.Serializer.Invoke(writer, args, context)
@@ -207,7 +213,10 @@ module internal SoapMessage =
         let contentType, body =
             if multipart then serializeMultipart context content
             else "text/xml; charset=utf-8", content.ToArray()
-        { RequestId = requestId
+        { XRoadHeader = header
+          MessageId = messageId
+          ServiceCode = methodMap.ServiceCode
+          ServiceVersion = methodMap.ServiceVersion |> Option.defaultValue ""
           ContentType = contentType
           Headers = [ "SOAPAction", ""; if multipart then "MIME-Version", "1.0" ]
           Body = body }
@@ -218,7 +227,7 @@ module private WebRequestTransport =
         output.Write(bytes, 0, bytes.Length)
         output.Write(body, 0, body.Length)
 
-    let send (endpoint: AbstractEndpointDeclaration) (methodMap: MethodMap) header (message: SoapMessage.Request) =
+    let send (endpoint: AbstractEndpointDeclaration) (message: SoapMessage.Request) =
         let request = WebRequest.Create(endpoint.Uri, Method="POST", ContentType=message.ContentType) |> unbox<HttpWebRequest>
         for name, value in message.Headers do
             request.Headers.Set(name, value)
@@ -227,12 +236,11 @@ module private WebRequestTransport =
                 (fun _ cert _ errors -> if errors = SslPolicyErrors.None then true else cert = endpoint.AcceptedServerCertificate)
         endpoint.AuthenticationCertificates |> Seq.iter (request.ClientCertificates.Add >> ignore)
 
-        let version = methodMap.ServiceVersion |> Option.defaultValue ""
         let outgoing =
             { new IXRoadRequest with
                 member _.HttpWebRequest = request
                 member _.Save(output) = save request.Headers message.Body output }
-        endpoint.TriggerRequestReady(RequestReadyEventArgs(outgoing, header, message.RequestId, methodMap.ServiceCode, version))
+        endpoint.TriggerRequestReady(RequestReadyEventArgs(outgoing, message.XRoadHeader, message.MessageId, message.ServiceCode, message.ServiceVersion))
         do
             use stream = request.GetRequestStream()
             stream.Write(message.Body, 0, message.Body.Length)
@@ -244,7 +252,7 @@ module private WebRequestTransport =
         let incoming =
             { new IXRoadResponse with
                 member _.Save(output) = save headers body output }
-        endpoint.TriggerResponseReady(ResponseReadyEventArgs(incoming, header, message.RequestId, methodMap.ServiceCode, version))
+        endpoint.TriggerResponseReady(ResponseReadyEventArgs(incoming, message.XRoadHeader, message.MessageId, message.ServiceCode, message.ServiceVersion))
         response.ContentType, body
 
 type public XRoadUtil =
@@ -252,7 +260,7 @@ type public XRoadUtil =
         let serviceMethod = endpoint.GetType().GetMethod(methodName, BindingFlags.Instance ||| BindingFlags.DeclaredOnly ||| BindingFlags.NonPublic ||| BindingFlags.Public)
         let serviceMethodMap = getMethodMap serviceMethod
         let message = SoapMessage.serialize serviceMethodMap endpoint.DefaultOffset header args
-        let contentType, body = WebRequestTransport.send endpoint serviceMethodMap header message
+        let contentType, body = WebRequestTransport.send endpoint message
         let result, attachments = SoapMessage.deserialize serviceMethodMap endpoint.DefaultOffset contentType body
         if serviceMethod.ReturnType.IsGenericType && serviceMethod.ReturnType.GetGenericTypeDefinition() = typedefof<MultipartResponse<_>> then
             Activator.CreateInstance(serviceMethod.ReturnType, [| box result; box attachments |])

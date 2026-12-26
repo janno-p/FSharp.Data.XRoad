@@ -79,7 +79,7 @@ let ``can serialize swaRef content`` () =
     |> shouldEqual """<?xml version="1.0" encoding="utf-8"?><Body xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:tns="http://test.x-road.eu/" xmlns:test="testns"><tns:Service1><request><Datafile>cid:test-id</Datafile></request></tns:Service1></Body>"""
 
 [<Fact>]
-let ``A multipart request carries the SOAP root and attachment through HTTP content`` () =
+let ``A multipart request carries the SOAP root and attachment through HTTP content`` () = task {
     let bytes = [| 0uy; 255uy; 13uy; 10uy; 128uy |]
     let payload = HasSwaRef(Datafile = BinaryContent.Create("report@example", bytes))
     use request = serializeRequest typeof<IServices> "Service1" (XRoadHeader(Id = "call-1")) [| payload |]
@@ -90,7 +90,7 @@ let ``A multipart request carries the SOAP root and attachment through HTTP cont
         contentType.Parameters |> Seq.find (fun p -> p.Name = name) |> fun p -> p.Value.Trim('"')
     let root = parameter "start"
     let boundary = parameter "boundary"
-    let body = request.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    let! body = request.Content.ReadAsByteArrayAsync()
     let text = Encoding.ASCII.GetString(body)
     Assert.Contains($"Content-ID: {root}\r\n", text)
     Assert.Contains("<Datafile>cid:report@example</Datafile>", text)
@@ -99,6 +99,7 @@ let ``A multipart request carries the SOAP root and attachment through HTTP cont
     let start = text.IndexOf(marker, System.StringComparison.Ordinal) + marker.Length
     body[start..start + bytes.Length - 1] |> shouldEqual bytes
     text.Substring(start + bytes.Length) |> shouldEqual $"\r\n--{boundary}--\r\n"
+}
 
 [<Fact>]
 let ``can deserialize null swaRef content`` () =
@@ -117,9 +118,9 @@ let ``can deserialize swaRef content`` () =
     hsr.Datafile |> should be (sameAs testAttachment)
 
 [<Fact>]
-let ``A referenced attachment remains readable after disposing the HTTP response`` () =
+let ``A referenced attachment remains readable after disposing the HTTP response`` () = task {
     let bytes = [| 13uy; 10uy; 0uy; 255uy; 13uy; 10uy; 128uy; 0uy; 13uy; 10uy |]
-    let readResponse () =
+    let readResponse () = task {
         use response = new HttpResponseMessage()
         let parts = new MultipartContent("related", "example-boundary")
         response.Content <- parts
@@ -132,15 +133,17 @@ let ``A referenced attachment remains readable after disposing the HTTP response
         let report = new ByteArrayContent(bytes)
         report.Headers.Add("Content-ID", "<report@example>")
         parts.Add(report)
-        deserializeResponse typeof<IServices> "Service1" response.Content
+        return! deserializeResponse typeof<IServices> "Service1" response.Content
+    }
 
-    let result, attachments = readResponse()
+    let! result, attachments = readResponse()
     let report = (unbox<HasSwaRef> result).Datafile
     report.ContentID |> shouldEqual "report@example"
     report.GetBytes() |> shouldEqual bytes
     let part = attachments |> Seq.exactlyOne
     part.ContentID |> shouldEqual "report@example"
     part.GetBytes() |> shouldEqual bytes
+}
 
 [<Fact>]
 let ``can deserialize empty swaRef content`` () =

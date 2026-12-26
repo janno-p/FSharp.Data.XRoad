@@ -11,24 +11,38 @@ open System.Text
 open System.Xml.Linq
 open Xunit
 
+let private client = XRoadMemberIdentifier("EE", "GOV", "123", "client")
+let private registry = XRoadMemberIdentifier("EE", "GOV", "456", "registry")
+
+let private multipartBody parts =
+    [ for part in parts do
+          yield "--parts"
+          yield! part
+      yield "--parts--"
+      yield "" ]
+    |> String.concat "\r\n"
+    |> Encoding.UTF8.GetBytes
+
 [<Fact>]
 let ``The getWsdl attachment is a readable service description after the call completes`` () =
     let description = """<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:registry"/>"""
     let envelope = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:x="http://x-road.eu/xsd/xroad.xsd">
         <s:Body><x:getWsdlResponse><x:serviceCode>lookup</x:serviceCode><x:serviceVersion>v1</x:serviceVersion></x:getWsdlResponse></s:Body>
     </s:Envelope>"""
-    let body =
-        [ "--parts"; "Content-Type: text/xml"; "Content-ID: <root>"; ""; envelope
-          "--parts"; "Content-Type: application/wsdl+xml"; "Content-ID: <description>"
-          "Content-Transfer-Encoding: base64"; ""; Convert.ToBase64String(Encoding.UTF8.GetBytes(description))
-          "--parts--"; "" ]
-        |> String.concat "\r\n"
-        |> Encoding.UTF8.GetBytes
-    let client = XRoadMemberIdentifier("EE", "GOV", "123", "client")
-    let service = XRoadServiceIdentifier(XRoadMemberIdentifier("EE", "GOV", "456", "registry"), "lookup", "v1")
+    let body = multipartBody [
+        [ "Content-Type: text/xml"; "Content-ID: <root>"; ""; envelope ]
+        [ "Content-Type: application/wsdl+xml"; "Content-ID: <description>"
+          "Content-Transfer-Encoding: base64"; ""; Convert.ToBase64String(Encoding.UTF8.GetBytes(description)) ]
+    ]
+    let service = XRoadServiceIdentifier(registry, "lookup", "v1")
     let openDescription (uri: Uri) = openWsdlStream uri.AbsoluteUri client service
-    let stream, _ = SoapServer.reply """multipart/related; start="<root>"; boundary=parts""" body openDescription
+    // The existing transport accepts an unquoted MIME type parameter.
+    let contentType = """multipart/related; type=text/xml; start="<root>"; boundary=parts"""
+    let stream, sent = SoapServer.reply contentType body openDescription
     use attachment = stream
+    let request = XElement.Parse(Encoding.UTF8.GetString(sent))
+    let serviceCode = request.Descendants(XName.Get("serviceCode", "http://x-road.eu/xsd/identifiers")) |> Seq.exactlyOne
+    Assert.Equal("getWsdl", serviceCode.Value)
     let document = XDocument.Load(attachment)
     Assert.Equal(XName.Get("definitions", "http://schemas.xmlsoap.org/wsdl/"), document.Root.Name)
     Assert.Equal("urn:registry", document.Root.Attribute(XName.Get("targetNamespace")).Value)
@@ -43,14 +57,11 @@ let ``Service discovery reads the SOAP part identified by the multipart start pa
             <id:serviceCode>lookup</id:serviceCode><id:serviceVersion>v1</id:serviceVersion>
         </x:service></x:listMethodsResponse></s:Body>
     </s:Envelope>"""
-    let body =
-        [ "--parts"; "Content-ID: <extra>"; ""; "<other/>"
-          "--parts"; "Content-ID: <soap>"; "Content-Type: text/xml"; ""; envelope
-          "--parts--"; "" ]
-        |> String.concat "\r\n"
-        |> Encoding.UTF8.GetBytes
-    let client = XRoadMemberIdentifier("EE", "GOV", "123", "client")
-    let service = XRoadServiceIdentifier(XRoadMemberIdentifier("EE", "GOV", "456", "registry"), "listMethods")
+    let body = multipartBody [
+        [ "Content-ID: <extra>"; ""; "<other/>" ]
+        [ "Content-ID: <soap>"; "Content-Type: text/xml"; ""; envelope ]
+    ]
+    let service = XRoadServiceIdentifier(registry, "listMethods")
     let methods, _ =
         SoapServer.reply """multipart/related; start="<soap>"; boundary=parts""" body (fun uri ->
             Http.downloadMethodsList uri client service)
