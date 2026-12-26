@@ -3,12 +3,25 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+function Assert-OnlyReference([string]$project, [string]$kind, [string]$include) {
+    # Inspect the project before the SDK adds implicit references such as FSharp.Core.
+    [xml]$xml = Get-Content -LiteralPath $project -Raw
+    $references = @($xml.SelectNodes('//ItemGroup/*') | Where-Object LocalName -Like '*Reference')
+    if ($references.Count -ne 1 -or $references[0].LocalName -ne $kind -or
+        $references[0].GetAttribute('Include').Replace('\', '/') -ne $include) {
+        throw "$project must declare exactly one reference: $kind '$include'."
+    }
+}
+
+$fixture = "$PSScriptRoot/Package"
+Assert-OnlyReference "$fixture/Contracts/Contracts.fsproj" PackageReference 'FSharp.Data.XRoad'
+Assert-OnlyReference "$fixture/App/App.csproj" ProjectReference '../Contracts/Contracts.fsproj'
+
 $version = '1.0.0-beta000'
 $work = [IO.Directory]::CreateTempSubdirectory('xroad-').FullName
 try {
     dotnet paket pack "$work/feed" --version $version
 
-    $fixture = "$PSScriptRoot/Package"
     Copy-Item "$fixture/Package.slnx", "$fixture/NuGet.Config" $work
     foreach ($project in 'Contracts', 'App') {
         $destination = New-Item -ItemType Directory -Path "$work/$project"

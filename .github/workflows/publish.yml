@@ -18,7 +18,6 @@ jobs:
       run: dotnet restore
     - name: Run tests
       run: dotnet test --no-restore
-      working-directory: ${{ github.workspace }}\tests\FSharp.Data.XRoad.Tests
     - run: dotnet build --configuration Release --no-restore
     - name: Create the package
       run: dotnet paket pack src\FSharp.Data.XRoad --version ${{ github.event.release.tag_name }}

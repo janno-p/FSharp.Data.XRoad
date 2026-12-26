@@ -44,7 +44,6 @@ jobs:
       run: dotnet restore
     - name: Run tests
       run: dotnet test
-      working-directory: ${{ github.workspace }}\tests\FSharp.Data.XRoad.Tests
     - run: dotnet build --configuration Release --no-restore
     - name: Pack and test the F# and C# consumers
       shell: pwsh
