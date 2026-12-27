@@ -36,6 +36,10 @@ let private apply (provider: ITypeProvider) name arguments =
 let private instance provider (uri: Uri) =
     apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
 
+let private generateUsingMetaService provider (uri: Uri) =
+    apply provider "GenerateTypesUsingMetaService"
+        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; "" |]
+
 let private descriptionError (uri: Uri) =
     use provider = new XRoadServiceProvider(config())
     Assert.ThrowsAny<Exception>(fun () ->
@@ -285,8 +289,7 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
     use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", server.Uri.AbsoluteUri)))
     rejected "XML schema" (fun () -> Schema.ProducerDescription.Load(http, wsdl.Uri, "en", []) |> ignore)
     use provider = new XRoadServiceProvider(config())
-    let arguments: obj[] = [| server.Uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; "" |]
-    Assert.ThrowsAny<WebException>(fun () -> apply provider "GenerateTypesUsingMetaService" arguments |> ignore) |> ignore
+    Assert.ThrowsAny<WebException>(fun () -> generateUsingMetaService provider server.Uri |> ignore) |> ignore
     Assert.Empty(server.Requests)
 
 [<Fact>]
@@ -384,42 +387,102 @@ let ``Disposing the discovery provider cancels an outstanding request`` () =
     Assert.True(pending.Wait(3500))
     Assert.Contains("cancelled", pending.Result)
 
-[<Fact>]
-let ``Download diagnostics omit credentials, query strings and server content`` () =
-    use server = new Server(fun _ stream ->
-        write stream "HTTP/1.1 403 private-reason\r\nContent-Length: 12\r\nConnection: close\r\n\r\nprivate-body")
-    use http = new Http.Client()
-    let check uri =
-        let error = Assert.Throws<InvalidOperationException>(fun () -> http.LoadDocument "WSDL" uri |> ignore)
-        Assert.DoesNotContain("private", error.ToString())
-        Assert.Contains("WSDL", error.Message)
-        error.Message
-    let credentials = UriBuilder(server.Uri, UserName = "private-user", Password = "private-password")
-    Assert.Contains("credentials", check credentials.Uri)
-    Assert.Empty(server.Requests)
-    Assert.Contains("403", check (Uri(server.Uri, "?token=private-token")))
-    use provider = new XRoadInstanceProvider(config())
-    let note = instance provider server.Uri |> nested "Producers" |> literal "<Note>"
-    Assert.Contains("listClients", note)
-    Assert.Contains("403", note)
-    Assert.DoesNotContain("private", note)
+let private assertRedacted (diagnostic: string) =
+    Assert.DoesNotContain("private-", diagnostic, StringComparison.OrdinalIgnoreCase)
+
+let private documentDiagnostic address =
+    let error = descriptionError address
+    assertRedacted (error.ToString())
+    error.Message
+
+let private checkDiagnostic (operation: string) (reason: string) (diagnostic: string) =
+    Assert.Contains(operation, diagnostic)
+    Assert.Contains(reason, diagnostic)
+    assertRedacted diagnostic
 
 [<Fact>]
-let ``Malformed XML and SOAP faults do not expose response content in the editor`` () =
-    use server = new Server(fun request stream ->
-        if request.Path.StartsWith("/listClients") then xml stream "<private-data></other>"
-        else
-            xml stream """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-                <s:Body><s:Fault><faultstring>private-data</faultstring></s:Fault></s:Body>
-            </s:Envelope>""")
+let ``Providers reject credentials before contacting a security server, WSDL or schema address`` () =
+    use forbidden = new Server(fun _ stream -> xml stream "")
+    let address = UriBuilder(forbidden.Uri, UserName = "private-user", Password = "private-password").Uri
     use provider = new XRoadInstanceProvider(config())
-    let root = instance provider server.Uri
-    let invalid = root |> nested "Producers" |> literal "<Note>"
-    let fault = root |> nested "CentralServices" |> literal "<Note>"
-    Assert.Contains("invalid XML", invalid)
-    Assert.Contains("SOAP fault", fault)
-    Assert.DoesNotContain("private-data", invalid)
-    Assert.DoesNotContain("private-data", fault)
+    let root = instance provider address
+    root |> nested "Producers" |> literal "<Note>" |> checkDiagnostic "listClients" "credentials"
+    root |> nested "CentralServices" |> literal "<Note>" |> checkDiagnostic "listCentralServices" "credentials"
+    documentDiagnostic address |> checkDiagnostic "WSDL" "credentials"
+    for location in [address.AbsoluteUri; $"//{address.UserInfo}@{address.Authority}/types.xsd"] do
+        use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", location)))
+        documentDiagnostic wsdl.Uri |> checkDiagnostic "XML schema" "credentials"
+    Assert.Empty(forbidden.Requests)
+
+let providerDownloads =
+    TheoryData<string>("listClients", "listCentralServices", "listMethods", "WSDL", "XML schema")
+
+let private checkDownloadFailure operation (reason: string) reply =
+    let path = "/private-session/xroad?token=private-token"
+    let discover select (address: Uri) =
+        use provider = new XRoadInstanceProvider(config())
+        // Discovery GETs replace the original query with the X-Road instance.
+        apply provider "LoadXRoadInstance" [| address.AbsoluteUri; "SUBSYSTEM:private-token/GOV/123/client"; false |]
+        |> select |> literal "<Note>"
+    let direct _ = reply
+    let withDocument (matches: Request -> bool) document request stream =
+        if matches request then xml stream document else reply stream
+    let handle, diagnose =
+        match operation with
+        | "listClients" -> direct, discover (nested "Producers")
+        | "listCentralServices" -> direct, discover (nested "CentralServices")
+        | "listMethods" ->
+            let services root = root |> nested "Producers" |> nested "GOV" |> nested "Agency (456)" |> nested "Services"
+            withDocument (fun request -> request.Method = "GET") clients, discover services
+        | "WSDL" -> direct, documentDiagnostic
+        | "XML schema" ->
+            let wsdl = description.Replace("types.xsd", "types.xsd?token=private-token")
+            withDocument (fun request -> request.Path = path) wsdl, documentDiagnostic
+        | _ -> failwith $"Unknown download: {operation}"
+    use server = new Server(handle)
+    let diagnostic = diagnose (Uri(server.Uri, path))
+    let request = Array.last server.Requests
+    Assert.Contains("/private-session/", request.Path)
+    Assert.Contains("=private-token", request.Path)
+    checkDiagnostic operation reason diagnostic
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``HTTP failures report the status without the request path, query, reason phrase or body`` operation =
+    checkDownloadFailure operation "403" (fun stream ->
+        write stream "HTTP/1.1 403 private-reason\r\nContent-Length: 12\r\nConnection: close\r\n\r\nprivate-body")
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``Malformed XML diagnostics omit the response content`` operation =
+    checkDownloadFailure operation "invalid XML" (fun stream -> xml stream "<private-data></other>")
+
+[<Theory>]
+[<InlineData("listClients")>]
+[<InlineData("listCentralServices")>]
+[<InlineData("listMethods")>]
+let ``Discovery reports SOAP faults without displaying the fault text`` operation =
+    checkDownloadFailure operation "SOAP fault" (fun stream ->
+        xml stream """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+            <s:Body><s:Fault><faultstring>private-data</faultstring></s:Fault></s:Body>
+        </s:Envelope>""")
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``A redirect to a different origin is rejected before contacting its target`` operation =
+    use forbidden = new Server(fun _ stream -> xml stream "")
+    let target = Uri(forbidden.Uri, "/private-session?token=private-token")
+    checkDownloadFailure operation "redirect" (fun stream -> redirect stream target.AbsoluteUri)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``A same-origin redirect cannot add credentials to the WSDL address`` () =
+    use server = new Server(fun request stream ->
+        let host = request.Headers |> List.find (fun header -> header.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
+        let authority = host.Substring("Host:".Length).Trim()
+        redirect stream $"//private-user:private-password@{authority}/forbidden")
+    documentDiagnostic server.Uri |> checkDiagnostic "redirect" "credentials"
+    Assert.Equal("/xroad", Assert.Single(server.Requests).Path)
 
 [<Fact>]
 let ``An XML schema import mismatch omits credentials from both namespaces`` () =
@@ -447,65 +510,68 @@ let ``An unsupported WSDL binding reports the problem without exposing its URI``
     Assert.Contains(diagnostic, error.Message, StringComparison.OrdinalIgnoreCase)
     Assert.DoesNotContain("user:secret", error.ToString())
 
-let private schemaError schema =
+let private checkSchemaError (expected: string) schema =
     use server = new Server(fun _ stream ->
         xml stream $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:example"
                 xmlns:xs="http://www.w3.org/2001/XMLSchema">
             <types>{schema}</types>
         </definitions>""")
-    descriptionError server.Uri
+    Assert.Contains(expected, documentDiagnostic server.Uri)
+
+let sensitiveReferences =
+    TheoryData<string>(
+        "https://private-user:private-password@external.test/?token=private-token",
+        "//private-user:private-password@external.test/schema",
+        "types.xsd?token=private-token",
+        "https://external.test/schema?token=private-token",
+        "https://external.test/schema;jsessionid=private-session")
 
 [<Theory>]
-[<InlineData("https://user:secret@external.test/?token=private")>]
-[<InlineData("//user:secret@external.test/schema")>]
+[<MemberData(nameof sensitiveReferences)>]
 let ``An invalid schema attribute cannot echo an authenticated URL in a provider diagnostic`` (value: string) =
-    let error = schemaError $"""<xs:schema targetNamespace="urn:example" elementFormDefault="{value}"/>"""
-    Assert.DoesNotContain("secret", error.ToString())
-    Assert.DoesNotContain("private", error.ToString())
-    Assert.Contains("elementFormDefault", error.Message)
+    checkSchemaError "elementFormDefault" $"""<xs:schema targetNamespace="urn:example" elementFormDefault="{value}"/>"""
 
-[<Fact>]
-let ``An invalid occurrence count identifies the attribute without quoting the value`` () =
-    let error = schemaError """<xs:schema targetNamespace="urn:example">
-        <xs:complexType name="Person"><xs:sequence minOccurs="types.xsd?token=private"/></xs:complexType>
+[<Theory>]
+[<MemberData(nameof sensitiveReferences)>]
+let ``An invalid occurrence count identifies the attribute without quoting the value`` (value: string) =
+    checkSchemaError "minOccurs" $"""<xs:schema targetNamespace="urn:example">
+        <xs:complexType name="Person"><xs:sequence minOccurs="{value}"/></xs:complexType>
     </xs:schema>"""
-    Assert.Contains("minOccurs", error.Message)
-    Assert.DoesNotContain("private", error.ToString())
 
-[<Fact>]
-let ``An invalid integer enumeration reports the restriction without quoting the value`` () =
-    let error = schemaError """<xs:schema targetNamespace="http://types.x-road.eu/">
+[<Theory>]
+[<MemberData(nameof sensitiveReferences)>]
+let ``An invalid integer enumeration reports the restriction without quoting the value`` (value: string) =
+    checkSchemaError "xs:int" $"""<xs:schema targetNamespace="http://types.x-road.eu/">
         <xs:simpleType name="Code"><xs:restriction base="xs:int">
-            <xs:enumeration value="https://user:secret@example.test/"/>
+            <xs:enumeration value="{value}"/>
         </xs:restriction></xs:simpleType>
     </xs:schema>"""
-    Assert.DoesNotContain("secret", error.ToString())
-    Assert.Contains("xs:int", error.Message)
-
-[<Fact>]
-let ``Duplicate schema definitions report the local name without exposing the namespace`` () =
-    let error = schemaError """<xs:schema targetNamespace="https://user:secret@example.test/">
-        <xs:complexType name="Person"/><xs:complexType name="Person"/>
-    </xs:schema>"""
-    Assert.DoesNotContain("secret", error.ToString())
-    Assert.Contains("Person", error.Message)
 
 [<Theory>]
-[<InlineData("https://user:secret@example.test/?token=private")>]
-[<InlineData("https://example.test/schema;jsessionid=secret")>]
+[<MemberData(nameof sensitiveReferences)>]
+let ``Duplicate schema definitions report the local name without exposing the namespace`` (ns: string) =
+    checkSchemaError "Person" $"""<xs:schema targetNamespace="{ns}">
+        <xs:complexType name="Person"/><xs:complexType name="Person"/>
+    </xs:schema>"""
+
+[<Theory>]
+[<MemberData(nameof sensitiveReferences)>]
 let ``Generated type errors omit credentials from the namespace of an unresolved reference`` (ns: string) =
-    use server = new Server(fun _ stream ->
-        xml stream $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
-            <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/"
-                    xmlns:other="{ns}">
-                <xs:complexType name="Person"><xs:sequence>
-                    <xs:element name="Name" type="other:MissingType"/>
-                </xs:sequence></xs:complexType>
-            </xs:schema></types>
-        </definitions>""")
+    let document = $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
+        <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/"
+                xmlns:other="{ns}">
+            <xs:complexType name="Person"><xs:sequence>
+                <xs:element name="Name" type="other:MissingType"/>
+            </xs:sequence></xs:complexType>
+        </xs:schema></types>
+    </definitions>"""
+    let check root =
+        let error = root |> nested "InvalidTypes" |> nested "EuXRoadTypes" |> nested "Person" |> literal "Errors"
+        Assert.Contains("MissingType", error)
+        assertRedacted error
     use provider = new XRoadServiceProvider(config())
-    let root = apply provider "GenerateTypesUsingServiceDescription" [| server.Uri.AbsoluteUri; "en"; "" |]
-    let error = root |> nested "InvalidTypes" |> nested "EuXRoadTypes" |> nested "Person" |> literal "Errors"
-    Assert.Contains("MissingType", error)
-    Assert.DoesNotContain("secret", error)
-    Assert.DoesNotContain("private", error)
+    apply provider "GenerateTypesFromString" [| document; "en"; "" |] |> check
+    use server = new Server(fun _ stream -> xml stream document)
+    apply provider "GenerateTypesUsingServiceDescription" [| server.Uri.AbsoluteUri; "en"; "" |] |> check
+    let fromAttachment, _ = replyWithWsdl document (generateUsingMetaService provider)
+    check fromAttachment

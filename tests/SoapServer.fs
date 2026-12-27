@@ -53,7 +53,14 @@ let waitForDisconnect (stream: Stream) =
 // Serve loopback requests on an ephemeral port, without an HTTP.sys reservation.
 type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2) =
     let listener = new TcpListener(IPAddress.Loopback, 0)
-    do listener.Start()
+    // Concurrent fixtures can collide between binding an ephemeral port and listening.
+    let rec start retries =
+        try listener.Start()
+        with :? SocketException as error ->
+            listener.Stop()
+            if retries > 0 && error.SocketErrorCode = SocketError.AddressAlreadyInUse then start (retries - 1)
+            else reraise()
+    do start 2
     let port = (listener.LocalEndpoint :?> IPEndPoint).Port
     let scheme = if certificate.IsSome then "https" else "http"
     let requests = ConcurrentQueue<Request>()
@@ -98,3 +105,24 @@ let reply contentType body (call: Uri -> 'T) =
     use server = new Server(fun _ stream -> respond stream contentType body)
     let result = call server.Uri
     result, (Array.exactlyOne server.Requests).Body
+
+let multipartBody parts =
+    [ for part in parts do
+          yield "--parts"
+          yield! part
+      yield "--parts--"
+      yield "" ]
+    |> String.concat "\r\n"
+    |> Encoding.UTF8.GetBytes
+
+let replyWithWsdl (description: string) call =
+    let envelope = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:x="http://x-road.eu/xsd/xroad.xsd">
+        <s:Body><x:getWsdlResponse><x:serviceCode>lookup</x:serviceCode><x:serviceVersion>v1</x:serviceVersion></x:getWsdlResponse></s:Body>
+    </s:Envelope>"""
+    let body = multipartBody [
+        [ "Content-Type: text/xml"; "Content-ID: <root>"; ""; envelope ]
+        [ "Content-Type: application/wsdl+xml"; "Content-ID: <description>"
+          "Content-Transfer-Encoding: base64"; ""; Convert.ToBase64String(Encoding.UTF8.GetBytes(description)) ]
+    ]
+    // The existing transport accepts an unquoted MIME type parameter.
+    reply """multipart/related; type=text/xml; start="<root>"; boundary=parts""" body call
