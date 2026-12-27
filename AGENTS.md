@@ -15,7 +15,7 @@
 ## Type provider wiring
 
 - `DesignTime` must compile runtime sources directly, except `FSharp.Data.XRoad.Runtime.fs`. The providers use `assemblyReplacementMap` to redirect generated references to `FSharp.Data.XRoad`.
-- `DesignTime.Tests` compiles the same runtime sources plus design-time code through `FSharp.Data.XRoad.Builder.fs`. Mirror shared file additions and compile order in all affected `.fsproj` files.
+- `DesignTime.Tests` compiles the same runtime sources and both providers. Mirror shared file additions and compile order in all affected `.fsproj` files. For provider tests with local HTTP or HTTPS fixtures, see `Downloads.fs`.
 - `ProvidedTypes.fsi` and `ProvidedTypes.fs` under `paket-files/` are checked-in SDK sources. Both design-time projects compile them.
 - The runtime build stages design-time DLLs under `bin/Release/typeproviders/fsharp41/` for `src/FSharp.Data.XRoad/paket.template`.
 - Trace WSDL generation from `XRoadServiceProvider` through `Schema.ProducerDescription.Load` to `Builder.buildServiceTypeMembers`. `Builder` emits the X-Road attributes that `Emit.getMethodMap` reads to build serializers for `Protocol.XRoadUtil.MakeServiceCall`.

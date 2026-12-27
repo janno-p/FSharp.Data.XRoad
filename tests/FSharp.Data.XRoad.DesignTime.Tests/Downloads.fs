@@ -1,0 +1,511 @@
+module FSharp.Data.XRoad.DesignTime.Tests.Downloads
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Net
+open System.Net.Http
+open System.Net.Security
+open System.Reflection
+open System.Security.Cryptography
+open System.Security.Cryptography.X509Certificates
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+open System.Xml.Linq
+open FSharp.Core.CompilerServices
+open FSharp.Data.XRoad
+open FSharp.Data.XRoad.SoapServer
+open FSharp.Data.XRoadImplementation
+open Xunit
+
+let private client = XRoadMemberIdentifier("EE", "GOV", "123", "client")
+let private producer = XRoadMemberIdentifier("EE", "GOV", "456")
+
+let private config () =
+    let references =
+        [| typeof<obj>; typeof<Uri>; typeof<unit>; typeof<XRoadMemberIdentifier> |]
+        |> Array.map _.Assembly.Location
+        |> Array.distinct
+    TypeProviderConfig((fun _ -> true), ReferencedAssemblies = references)
+
+let private apply (provider: ITypeProvider) name arguments =
+    let ns = provider.GetNamespaces() |> Array.exactlyOne
+    provider.ApplyStaticArguments(ns.ResolveTypeName(name), [| "Fixture" |], arguments)
+
+let private instance provider (uri: Uri) =
+    apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
+
+let private descriptionError (uri: Uri) =
+    use provider = new XRoadServiceProvider(config())
+    Assert.ThrowsAny<Exception>(fun () ->
+        apply provider "GenerateTypesUsingServiceDescription" [| uri.AbsoluteUri; "en"; "" |] |> ignore)
+
+let private nested name (parent: Type) =
+    let child = parent.GetNestedType(name, BindingFlags.Public ||| BindingFlags.DeclaredOnly)
+    Assert.NotNull(child)
+    child
+
+let private literal name (parent: Type) =
+    parent.GetField(name, BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly).GetRawConstantValue() :?> string
+
+let private xml stream (body: string) =
+    respond stream "text/xml" (Encoding.UTF8.GetBytes(body))
+
+let private redirect stream location =
+    write stream $"HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+let private clients = """<x:clientList xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
+    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode></x:id><x:name>Agency</x:name></x:member>
+    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>registry</i:subsystemCode></x:id></x:member>
+    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>other</i:subsystemCode></x:id></x:member>
+    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>789</i:memberCode></x:id><x:name>Office</x:name></x:member>
+</x:clientList>"""
+
+let private central = """<x:centralServiceList xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
+    <x:centralService><i:serviceCode>lookupPerson</i:serviceCode></x:centralService>
+</x:centralServiceList>"""
+
+let private methods = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+        xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
+    <s:Body><x:listMethodsResponse><x:service>
+        <i:xRoadInstance>EE</i:xRoadInstance><i:memberClass>GOV</i:memberClass>
+        <i:memberCode>456</i:memberCode><i:subsystemCode>registry</i:subsystemCode>
+        <i:serviceCode>lookup</i:serviceCode><i:serviceVersion>v1</i:serviceVersion>
+    </x:service></x:listMethodsResponse></s:Body>
+</s:Envelope>"""
+
+[<Fact>]
+let ``Discovery queries only the selected producer when its services are explored`` () =
+    use server = new Server(fun request stream ->
+        match request.Method, request.Path with
+        | "GET", "/listClients?xRoadInstance=EE" -> xml stream clients
+        | "GET", "/listCentralServices?xRoadInstance=EE" -> xml stream central
+        | "POST", "/xroad" -> xml stream methods
+        | _ -> failwith $"Unexpected {request.Method} {request.Path}")
+    use provider = new XRoadInstanceProvider(config())
+    let root = instance provider server.Uri
+    let producers = root |> nested "Producers"
+    let centralServices = root |> nested "CentralServices"
+    Assert.Empty(server.Requests)
+
+    let members = producers |> nested "GOV"
+    let agency = members |> nested "Agency (456)"
+    members |> nested "Office (789)" |> ignore
+    let subsystems = agency |> nested "Subsystems"
+    subsystems |> nested "other" |> ignore
+    let services = subsystems |> nested "registry" |> nested "Services"
+    Assert.Equal("MEMBER:EE/GOV/456", agency |> literal "IdentifierString")
+    Assert.Single(server.Requests) |> ignore
+
+    let service = services |> nested "lookup/v1"
+    Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", service |> literal "IdentifierString")
+    Assert.Equal(2, server.Requests.Length)
+    let post = server.Requests[1]
+    Assert.Contains("SOAPAction:", post.Headers |> List.map _.Trim(), StringComparer.OrdinalIgnoreCase)
+    let envelope = XElement.Parse(Encoding.UTF8.GetString(post.Body))
+    let clientHeader = envelope.Descendants(XName.Get("client", XmlNamespace.XRoad)) |> Seq.exactlyOne
+    Assert.Equal("client", clientHeader.Element(XName.Get("subsystemCode", XmlNamespace.XRoadIdentifiers)).Value)
+    let serviceHeader = envelope.Descendants(XName.Get("service", XmlNamespace.XRoad)) |> Seq.exactlyOne
+    Assert.Equal("registry", serviceHeader.Element(XName.Get("subsystemCode", XmlNamespace.XRoadIdentifiers)).Value)
+    Assert.Equal("listMethods", serviceHeader.Element(XName.Get("serviceCode", XmlNamespace.XRoadIdentifiers)).Value)
+    Assert.NotNull(envelope.Element(XName.Get("Body", XmlNamespace.SoapEnv)).Element(XName.Get("listMethods", XmlNamespace.XRoad)))
+
+    let centralService = centralServices |> nested "lookupPerson"
+    Assert.Equal("CENTRALSERVICE:EE/lookupPerson", centralService |> literal "IdentifierString")
+    Assert.Equal(3, server.Requests.Length)
+
+[<Fact>]
+let ``Discovery reuses the member list until refresh or provider disposal`` () =
+    use server = new Server(fun _ stream -> xml stream clients)
+    let explore provider refresh =
+        apply provider "LoadXRoadInstance" [| server.Uri.AbsoluteUri; "MEMBER:EE/GOV/123"; refresh |]
+        |> nested "Producers" |> nested "GOV" |> ignore
+    do
+        use provider = new XRoadInstanceProvider(config())
+        explore provider false
+        explore provider false
+        Assert.Single(server.Requests) |> ignore
+        explore provider true
+        Assert.Equal(2, server.Requests.Length)
+    use next = new XRoadInstanceProvider(config())
+    explore next false
+    Assert.Equal(3, server.Requests.Length)
+
+[<Fact>]
+let ``A slower discovery request cannot replace a refreshed central service list`` () =
+    let response code =
+        new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(central.Replace("lookupPerson", code)))
+    use started = new ManualResetEventSlim()
+    let original = TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let handler =
+        { new HttpClientHandler() with
+            override _.SendAsync(_, _) =
+                if started.IsSet then Task.FromResult(response "refreshed")
+                else
+                    started.Set()
+                    original.Task }
+    use http = new Http.Client(handler = handler)
+    let getList = http.ListCentralServices (Uri("https://server.test/")) "EE"
+    let pending = Task.Run(fun () -> getList false)
+    try
+        Assert.True(started.Wait(5000))
+        Assert.Equal("refreshed", getList true |> List.exactlyOne)
+    finally
+        original.SetResult(response "old")
+    pending.GetAwaiter().GetResult() |> ignore
+    Assert.Equal("refreshed", getList false |> List.exactlyOne)
+
+let private description = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
+    <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://test.x-road.eu/">
+        <xs:import namespace="http://types.x-road.eu/" schemaLocation="types.xsd"/>
+    </xs:schema></types>
+</definitions>"""
+
+let private personSchema = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+    <xs:complexType name="Person"/></xs:schema>"""
+
+let private assertPerson root =
+    root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Person" |> ignore
+
+let private generatePerson provider (source: string) =
+    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; "" |] |> assertPerson
+
+[<Fact>]
+let ``Local WSDL and schema files can be reopened exclusively after generation`` () =
+    let folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"xroad {Guid.NewGuid()}"))
+    try
+        let wsdl = Path.Combine(folder.FullName, "service.wsdl")
+        let schema = Path.Combine(folder.FullName, "types.xsd")
+        let doctype = """<!DOCTYPE definitions [<!ENTITY file "types.xsd">]>"""
+        File.WriteAllText(wsdl, doctype + description.Replace("types.xsd", "&file;"))
+        File.WriteAllText(schema, personSchema)
+        use provider = new XRoadServiceProvider(config())
+        generatePerson provider wsdl
+        for path in [wsdl; schema] do
+            use stream = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            Assert.True(stream.Length > 0L)
+    finally
+        folder.Delete(true)
+
+[<Fact>]
+let ``An absolute file path in inline WSDL stays local even with an HTTP namespace`` () =
+    use server = new Server(fun _ stream -> xml stream personSchema)
+    let path = Path.GetTempFileName()
+    try
+        File.WriteAllText(path, personSchema)
+        let document = XDocument.Parse(description)
+        document.Root.SetAttributeValue(XName.Get("targetNamespace"), server.Uri.AbsoluteUri)
+        let import = document.Descendants(XName.Get("import", XmlNamespace.Xsd)) |> Seq.exactlyOne
+        import.SetAttributeValue(XName.Get("schemaLocation"), path)
+        use provider = new XRoadServiceProvider(config())
+        apply provider "GenerateTypesFromString" [| document.ToString(); "en"; "" |] |> assertPerson
+        Assert.Empty(server.Requests)
+    finally
+        File.Delete(path)
+
+[<Fact>]
+let ``A remote WSDL can use internal entities without downloading an external DTD`` () =
+    use forbidden = new Server(fun _ stream -> xml stream "")
+    let doctype = $"""<!DOCTYPE definitions SYSTEM "{forbidden.Uri.AbsoluteUri}" [<!ENTITY file "/types.xsd">]>"""
+    use server = new Server(fun request stream ->
+        match request.Path with
+        | "/xroad" -> xml stream (doctype + description.Replace("types.xsd", "&file;"))
+        | "/types.xsd" -> xml stream personSchema
+        | _ -> failwith $"Unexpected {request.Path}")
+    use provider = new XRoadServiceProvider(config())
+    generatePerson provider server.Uri.AbsoluteUri
+    Assert.Empty(forbidden.Requests)
+    Assert.Equal(2, server.Requests.Length)
+
+[<Fact>]
+let ``The provider loads remote WSDL and resolves each XML schema from the final URL`` () =
+    use server = new Server(fun request stream ->
+        let accepts (mediaType: string) =
+            request.Headers |> List.exists (fun header ->
+                header.StartsWith("Accept:", StringComparison.OrdinalIgnoreCase) && header.Contains(mediaType))
+        match request.Path with
+        | "/xroad" -> redirect stream "/descriptions/service.wsdl"
+        | "/descriptions/service.wsdl" when accepts "application/wsdl+xml" ->
+            respond stream "application/wsdl+xml" (Encoding.UTF8.GetBytes(description))
+        | "/descriptions/service.wsdl" -> write stream "HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\n\r\n"
+        | "/descriptions/types.xsd" -> redirect stream "../schemas/base.xsd"
+        | "/schemas/base.xsd" ->
+            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+                <xs:include schemaLocation="person.xsd"/></xs:schema>"""
+        | "/schemas/person.xsd" -> xml stream personSchema
+        | _ -> failwith $"Unexpected {request.Path}")
+    use provider = new XRoadServiceProvider(config())
+    generatePerson provider server.Uri.AbsoluteUri
+    Assert.Equal(5, server.Requests.Length)
+
+[<Fact>]
+let ``A second redirect cannot send a discovery POST to a different port`` () =
+    use forbidden = new Server(fun _ stream -> xml stream methods)
+    use server = new Server(fun request stream ->
+        redirect stream (if request.Path = "/xroad" then "/next" else forbidden.Uri.AbsoluteUri))
+    use http = new Http.Client()
+    let error = Assert.Throws<InvalidOperationException>(fun () -> http.ListMethods server.Uri client producer |> ignore)
+    Assert.Contains("redirect", error.Message)
+    Assert.Equal(2, server.Requests.Length)
+    Assert.Equal("POST", server.Requests[1].Method)
+    Assert.Equal<byte>(server.Requests[0].Body, server.Requests[1].Body)
+    Assert.Empty(forbidden.Requests)
+
+let private certificate () =
+    use key = RSA.Create()
+    key.KeySize <- 2048
+    let request = CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+    let names = SubjectAlternativeNameBuilder()
+    names.AddIpAddress(IPAddress.Loopback)
+    request.CertificateExtensions.Add(names.Build())
+    let now = DateTimeOffset.UtcNow
+    // Windows TLS needs a private key that Schannel can reopen.
+    use cert = request.CreateSelfSigned(now.AddDays(-1.), now.AddDays(1.))
+    let pfx = cert.Export(X509ContentType.Pfx)
+#if NETFRAMEWORK
+    new X509Certificate2(pfx)
+#else
+    X509CertificateLoader.LoadPkcs12(pfx, null)
+#endif
+
+[<Fact>]
+let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`` () =
+    use cert = certificate ()
+    use server = new Server((fun _ stream -> xml stream clients), cert)
+    use http = new Http.Client()
+    let rejected operation call =
+        let error = Assert.Throws<HttpRequestException>(Action call)
+        Assert.Contains(operation, error.Message)
+        Assert.Contains("TLS certificate", error.Message)
+    rejected "listClients" (fun () -> http.ListClients server.Uri "EE" false |> ignore)
+    rejected "listCentralServices" (fun () -> http.ListCentralServices server.Uri "EE" false |> ignore)
+    rejected "listMethods" (fun () -> http.ListMethods server.Uri client producer |> ignore)
+    rejected "WSDL" (fun () -> Schema.ProducerDescription.Load(http, server.Uri, "en", []) |> ignore)
+    use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", server.Uri.AbsoluteUri)))
+    rejected "XML schema" (fun () -> Schema.ProducerDescription.Load(http, wsdl.Uri, "en", []) |> ignore)
+    use provider = new XRoadServiceProvider(config())
+    let arguments: obj[] = [| server.Uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; "" |]
+    Assert.ThrowsAny<WebException>(fun () -> apply provider "GenerateTypesUsingMetaService" arguments |> ignore) |> ignore
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``An HTTPS download refuses a downgrade before contacting the HTTP server`` () =
+    use forbidden = new Server(fun _ stream -> xml stream clients)
+    use cert = certificate ()
+    use server = new Server((fun request stream ->
+        match request.Path with
+        | "/xroad" -> xml stream clients
+        | "/service.wsdl" -> xml stream (description.Replace("types.xsd", forbidden.Uri.AbsoluteUri))
+        | _ -> redirect stream forbidden.Uri.AbsoluteUri), cert)
+    // Trust just the fixture certificate on this test client. Leave platform trust unchanged.
+    let handler = new HttpClientHandler()
+    handler.ServerCertificateCustomValidationCallback <- fun _ actual _ errors ->
+        errors = SslPolicyErrors.RemoteCertificateChainErrors && cert.Equals(actual)
+    use http = new Http.Client(handler = handler)
+    let _, doc = http.LoadDocument "XML" server.Uri
+    Assert.Equal("clientList", doc.Root.Name.LocalName)
+    let error = Assert.Throws<InvalidOperationException>(fun () -> http.ListClients server.Uri "EE" false |> ignore)
+    Assert.Contains("downgrade", error.Message)
+    let schemaError = Assert.Throws<InvalidOperationException>(fun () ->
+        Schema.ProducerDescription.Load(http, Uri(server.Uri, "service.wsdl"), "en", []) |> ignore)
+    Assert.Contains("downgrade", schemaError.Message)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``An inline WSDL with an HTTPS namespace has no HTTPS transport`` () =
+    use server = new Server(fun _ stream -> xml stream clients)
+    let address = UriBuilder(server.Uri, UserName = "user", Password = "secret")
+    let input = description.Replace("http://test.x-road.eu/", "https://test.x-road.eu/").Replace("types.xsd", address.Uri.AbsoluteUri)
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        apply provider "GenerateTypesFromString" [| input; "en"; "" |] |> ignore)
+    Assert.Contains("credentials", error.Message)
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``An inline WSDL with a relative target namespace cannot trigger a namespace download`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    let input = $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="relative">
+        <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:example">
+            <xs:import namespace="{forbidden.Uri.AbsoluteUri}"/>
+        </xs:schema></types>
+    </definitions>"""
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        apply provider "GenerateTypesFromString" [| input; "en"; "" |] |> ignore)
+    Assert.Empty(forbidden.Requests)
+    Assert.Contains("XML schema", error.Message)
+
+[<Fact>]
+let ``A getWsdl attachment retrieved over HTTPS cannot import an HTTP schema`` () =
+    use forbidden = new Server(fun _ stream -> xml stream clients)
+    let document = XDocument.Parse(description.Replace("types.xsd", forbidden.Uri.AbsoluteUri))
+    use http = new Http.Client()
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        Schema.ProducerDescription.Load(http, document, "en", [], securityServerUri = Uri("https://server.test/xroad")) |> ignore)
+    Assert.Contains("downgrade", error.Message)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``An oversized service description fails before the editor buffers its contents`` () =
+    use server = new Server(fun _ stream ->
+        write stream "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\nConnection: close\r\n\r\n")
+    let error = descriptionError server.Uri
+    Assert.Contains("WSDL", error.Message)
+    Assert.Contains("size limit", error.Message)
+
+[<Fact>]
+let ``The download timeout covers a stalled response body and releases the connection`` () =
+    use closed = new ManualResetEventSlim()
+    use server = new Server(fun _ stream ->
+        write stream "HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n<partial>"
+        waitForDisconnect stream
+        closed.Set())
+    use http = new Http.Client(timeout = TimeSpan.FromMilliseconds(500.))
+    let timer = Stopwatch.StartNew()
+    let error = Assert.Throws<TimeoutException>(fun () -> http.LoadDocument "WSDL" server.Uri |> ignore)
+    Assert.Contains("WSDL", error.Message)
+    Assert.Contains("timed out", error.Message)
+    Assert.True(timer.Elapsed < TimeSpan.FromSeconds(4.))
+    Assert.True(closed.Wait(3500))
+
+[<Fact>]
+let ``Disposing the discovery provider cancels an outstanding request`` () =
+    use received = new ManualResetEventSlim()
+    use server = new Server(fun _ stream ->
+        received.Set()
+        waitForDisconnect stream)
+    let provider = new XRoadInstanceProvider(config())
+    let producers = instance provider server.Uri |> nested "Producers"
+    let pending = Task.Run(fun () -> producers |> literal "<Note>")
+    try Assert.True(received.Wait(5000))
+    finally (provider :> IDisposable).Dispose()
+    Assert.True(pending.Wait(3500))
+    Assert.Contains("cancelled", pending.Result)
+
+[<Fact>]
+let ``Download diagnostics omit credentials, query strings and server content`` () =
+    use server = new Server(fun _ stream ->
+        write stream "HTTP/1.1 403 private-reason\r\nContent-Length: 12\r\nConnection: close\r\n\r\nprivate-body")
+    use http = new Http.Client()
+    let check uri =
+        let error = Assert.Throws<InvalidOperationException>(fun () -> http.LoadDocument "WSDL" uri |> ignore)
+        Assert.DoesNotContain("private", error.ToString())
+        Assert.Contains("WSDL", error.Message)
+        error.Message
+    let credentials = UriBuilder(server.Uri, UserName = "private-user", Password = "private-password")
+    Assert.Contains("credentials", check credentials.Uri)
+    Assert.Empty(server.Requests)
+    Assert.Contains("403", check (Uri(server.Uri, "?token=private-token")))
+    use provider = new XRoadInstanceProvider(config())
+    let note = instance provider server.Uri |> nested "Producers" |> literal "<Note>"
+    Assert.Contains("listClients", note)
+    Assert.Contains("403", note)
+    Assert.DoesNotContain("private", note)
+
+[<Fact>]
+let ``Malformed XML and SOAP faults do not expose response content in the editor`` () =
+    use server = new Server(fun request stream ->
+        if request.Path.StartsWith("/listClients") then xml stream "<private-data></other>"
+        else
+            xml stream """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+                <s:Body><s:Fault><faultstring>private-data</faultstring></s:Fault></s:Body>
+            </s:Envelope>""")
+    use provider = new XRoadInstanceProvider(config())
+    let root = instance provider server.Uri
+    let invalid = root |> nested "Producers" |> literal "<Note>"
+    let fault = root |> nested "CentralServices" |> literal "<Note>"
+    Assert.Contains("invalid XML", invalid)
+    Assert.Contains("SOAP fault", fault)
+    Assert.DoesNotContain("private-data", invalid)
+    Assert.DoesNotContain("private-data", fault)
+
+[<Fact>]
+let ``An XML schema import mismatch omits credentials from both namespaces`` () =
+    use server = new Server(fun request stream ->
+        if request.Path = "/xroad" then
+            xml stream (description.Replace("http://types.x-road.eu/", "https://private-user:secret@expected.test/"))
+        else
+            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                targetNamespace="https://private-user:secret@actual.test/"/>""")
+    let error = descriptionError server.Uri
+    Assert.Contains("targetNamespace", error.Message)
+    Assert.DoesNotContain("secret", error.ToString())
+    Assert.DoesNotContain("private-user", error.ToString())
+
+[<Theory>]
+[<InlineData("external:binding", "external")>]
+[<InlineData("https://user:secret@external.test/", "qualified name")>]
+let ``An unsupported WSDL binding reports the problem without exposing its URI`` (binding: string) (diagnostic: string) =
+    use server = new Server(fun _ stream ->
+        xml stream $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:example"
+                xmlns:external="https://user:secret@external.test/">
+            <service name="service"><port name="lookup" binding="{binding}"/></service>
+        </definitions>""")
+    let error = descriptionError server.Uri
+    Assert.Contains(diagnostic, error.Message, StringComparison.OrdinalIgnoreCase)
+    Assert.DoesNotContain("user:secret", error.ToString())
+
+let private schemaError schema =
+    use server = new Server(fun _ stream ->
+        xml stream $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:example"
+                xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <types>{schema}</types>
+        </definitions>""")
+    descriptionError server.Uri
+
+[<Theory>]
+[<InlineData("https://user:secret@external.test/?token=private")>]
+[<InlineData("//user:secret@external.test/schema")>]
+let ``An invalid schema attribute cannot echo an authenticated URL in a provider diagnostic`` (value: string) =
+    let error = schemaError $"""<xs:schema targetNamespace="urn:example" elementFormDefault="{value}"/>"""
+    Assert.DoesNotContain("secret", error.ToString())
+    Assert.DoesNotContain("private", error.ToString())
+    Assert.Contains("elementFormDefault", error.Message)
+
+[<Fact>]
+let ``An invalid occurrence count identifies the attribute without quoting the value`` () =
+    let error = schemaError """<xs:schema targetNamespace="urn:example">
+        <xs:complexType name="Person"><xs:sequence minOccurs="types.xsd?token=private"/></xs:complexType>
+    </xs:schema>"""
+    Assert.Contains("minOccurs", error.Message)
+    Assert.DoesNotContain("private", error.ToString())
+
+[<Fact>]
+let ``An invalid integer enumeration reports the restriction without quoting the value`` () =
+    let error = schemaError """<xs:schema targetNamespace="http://types.x-road.eu/">
+        <xs:simpleType name="Code"><xs:restriction base="xs:int">
+            <xs:enumeration value="https://user:secret@example.test/"/>
+        </xs:restriction></xs:simpleType>
+    </xs:schema>"""
+    Assert.DoesNotContain("secret", error.ToString())
+    Assert.Contains("xs:int", error.Message)
+
+[<Fact>]
+let ``Duplicate schema definitions report the local name without exposing the namespace`` () =
+    let error = schemaError """<xs:schema targetNamespace="https://user:secret@example.test/">
+        <xs:complexType name="Person"/><xs:complexType name="Person"/>
+    </xs:schema>"""
+    Assert.DoesNotContain("secret", error.ToString())
+    Assert.Contains("Person", error.Message)
+
+[<Theory>]
+[<InlineData("https://user:secret@example.test/?token=private")>]
+[<InlineData("https://example.test/schema;jsessionid=secret")>]
+let ``Generated type errors omit credentials from the namespace of an unresolved reference`` (ns: string) =
+    use server = new Server(fun _ stream ->
+        xml stream $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
+            <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/"
+                    xmlns:other="{ns}">
+                <xs:complexType name="Person"><xs:sequence>
+                    <xs:element name="Name" type="other:MissingType"/>
+                </xs:sequence></xs:complexType>
+            </xs:schema></types>
+        </definitions>""")
+    use provider = new XRoadServiceProvider(config())
+    let root = apply provider "GenerateTypesUsingServiceDescription" [| server.Uri.AbsoluteUri; "en"; "" |]
+    let error = root |> nested "InvalidTypes" |> nested "EuXRoadTypes" |> nested "Person" |> literal "Errors"
+    Assert.Contains("MissingType", error)
+    Assert.DoesNotContain("secret", error)
+    Assert.DoesNotContain("private", error)

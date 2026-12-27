@@ -61,10 +61,10 @@ let ``Service discovery reads the SOAP part identified by the multipart start pa
         [ "Content-ID: <extra>"; ""; "<other/>" ]
         [ "Content-ID: <soap>"; "Content-Type: text/xml"; ""; envelope ]
     ]
-    let service = XRoadServiceIdentifier(registry, "listMethods")
+    use http = new Http.Client()
     let methods, _ =
         SoapServer.reply """multipart/related; start="<soap>"; boundary=parts""" body (fun uri ->
-            Http.downloadMethodsList uri client service)
+            http.ListMethods uri client registry)
     Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", (List.exactlyOne methods).ToString())
 
 [<Fact>]
@@ -84,7 +84,8 @@ let ``An included XML schema with a numeric URI fragment is distinct from an inl
                     </xs:schema>
                 </wsdl:types>
             </wsdl:definitions>""")
-        let schemas = Parser.parseSchema (System.Uri(path).AbsoluteUri) definitions
+        use http = new Http.Client()
+        let schemas = Parser.parseSchema http (Parser.DocumentLocation.FromUri(Uri(path))) definitions
         let types = schemas["urn:test"].Types
         Assert.Contains(XName.Get("Inline", "urn:test"), types.Keys)
         Assert.Contains(XName.Get("Included", "urn:test"), types.Keys)
@@ -96,7 +97,8 @@ let private generateTypesFiltered filter serviceId =
     let clientId = "SUBSYSTEM:ee-dev/GOV/70000310/kir-arendus" |> XRoadMemberIdentifier.Parse
     use stream = openWsdlStream Common.host clientId serviceId
     let document = XDocument.Load(stream)
-    let schema = ProducerDescription.Load(document, "en", filter)
+    use http = new Http.Client()
+    let schema = ProducerDescription.Load(http, document, "en", filter, securityServerUri = Uri(Common.host))
     let asm = ProvidedAssembly()
     let serviceTy = ProvidedTypeDefinition(asm, "FSharp.Data.XRoad", "GenerateTypesUsingMetaService", Some typeof<obj>, isErased=false)
     serviceTy.AddMembers(Builder.buildServiceTypeMembers schema)

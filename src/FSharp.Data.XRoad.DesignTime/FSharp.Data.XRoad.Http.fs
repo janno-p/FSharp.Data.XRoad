@@ -1,63 +1,101 @@
 ﻿module internal FSharp.Data.XRoad.Http
 
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
-open System.Net
+open System.Net.Http
 open System.Text
+open System.Threading
 open System.Xml
 open System.Xml.Linq
 
-let [<Literal>] XML_CONTENT_TYPE = "text/xml; charset=UTF-8"
+// An origin identifies the server without exposing user info, paths or query strings.
+let private origin (uri: Uri) =
+    uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
 
-let utf8WithoutBom = UTF8Encoding(false)
+let checkDowngrade (source: Uri) (target: Uri) =
+    if source.Scheme = "https" && target.Scheme = "http" then
+        invalidOp "Refused an HTTPS downgrade to HTTP."
 
-let createRequest (uri: Uri)  =
-    ServicePointManager.SecurityProtocol <- SecurityProtocolType.Tls12 ||| SecurityProtocolType.Tls11 ||| SecurityProtocolType.Tls
-    let request = WebRequest.Create(uri: Uri) |> unbox<HttpWebRequest>
-    request.Accept <- "application/xml"
-    if uri.Scheme = "https" then request.ServerCertificateValidationCallback <- (fun _ _ _ _ -> true)
-    request
+let private redirectTarget (uri: Uri) (location: Uri) =
+    if isNull location then invalidOp "The redirect has no valid Location."
+    match Uri.TryCreate(uri, location) with
+    | false, _ -> invalidOp "The redirect has no valid Location."
+    | true, target ->
+        checkDowngrade uri target
+        if origin uri <> origin target || target.UserInfo <> "" then
+            invalidOp "Refused a redirect outside the original origin or containing credentials."
+        target
 
-let downloadFile path uri =
-    let request = uri |> createRequest
-    use response = request.GetResponse()
-    use responseStream = response.GetResponseStream()
-    use file = File.OpenWrite(path)
-    file.SetLength(0L)
-    responseStream.CopyTo(file)
+let private loadXml (stream: Stream) =
+    // Keep internal declarations compatible with XDocument.Load, but never resolve external entities.
+    let settings = XmlReaderSettings(XmlResolver = null, DtdProcessing = DtdProcessing.Parse, MaxCharactersFromEntities = 10_000_000L)
+    use reader = XmlReader.Create(stream, settings)
+    XDocument.Load(reader)
 
-let post (stream: Stream) uri =
-    let request = uri |> createRequest
-    request.Method <- "POST"
-    request.ContentType <- XML_CONTENT_TYPE
-    request.Headers.Set("SOAPAction", "")
-    use requestStream = request.GetRequestStream()
-    stream.Position <- 0L
-    stream.CopyTo(requestStream)
-    requestStream.Flush()
-    requestStream.Close()
-    use response = request.GetResponse()
-    use stream = response.GetResponseStream()
-    let envelope, _ = stream |> Extensions.readBytes |> MultipartMessage.read response.ContentType
-    use contentStream = new MemoryStream(envelope, false)
-    XDocument.Load(contentStream)
+let private loadEnvelope (headers: Headers.HttpContentHeaders) (buffer: MemoryStream) =
+    let contentType =
+        match headers.TryGetValues("Content-Type") with
+        | true, values -> Seq.head values
+        | _ -> ""
+    let envelope =
+        try MultipartMessage.read contentType (buffer.ToArray()) |> fst
+        with
+        | Failure _ | :? FormatException -> invalidOp "Invalid multipart response."
+    use content = new MemoryStream(envelope, false)
+    loadXml content
 
-/// Remember previously downloaded content in temporary files.
-let cache = ConcurrentDictionary<Uri, FileInfo>()
+let private readResponse (response: HttpResponseMessage) (token: CancellationToken) parse =
+    let checkSize size =
+        if size > 32L * 1024L * 1024L then invalidOp "The response exceeds the 32 MiB size limit."
+    checkSize (response.Content.Headers.ContentLength.GetValueOrDefault())
+    // On .NET Framework a pending stream read may ignore cancellation until the response is closed.
+    use registration = token.Register(fun () -> response.Dispose())
+    use stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+    use buffer = new MemoryStream()
+    // Chunked responses may omit Content-Length.
+    let chunk = Array.zeroCreate<byte> 81920
+    let rec copy () =
+        let count = stream.ReadAsync(chunk, 0, chunk.Length, token).GetAwaiter().GetResult()
+        if count > 0 then
+            checkSize (buffer.Length + int64 count)
+            buffer.Write(chunk, 0, count)
+            copy ()
+    copy ()
+    token.ThrowIfCancellationRequested()
+    buffer.Position <- 0L
+    parse response.Content.Headers buffer
 
-/// Downloads producer list if not already downloaded previously.
-/// Can be forced to redownload file by `refresh` parameters.
-let getFile refresh uri =
-    let f uri =
-        let fileName = Path.GetTempFileName()
-        uri |> downloadFile fileName
-        FileInfo(fileName)
-    let file = if not refresh then cache.GetOrAdd(uri, f) else cache.AddOrUpdate(uri, f, (fun uri _ -> f uri))
-    XDocument.Load(file.OpenRead())
+type private Request = Get | SoapPost of byte[]
+type private Response = Redirect of Uri | Document of XDocument
 
-let buildRequest (writer: XmlWriter) (writeBody: unit -> unit) (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
+let private send (client: HttpClient) (token: CancellationToken) requestKind (uri: Uri) =
+    use request = new HttpRequestMessage(RequestUri = uri)
+    let parse =
+        match requestKind with
+        | Get ->
+            request.Method <- HttpMethod.Get
+            request.Headers.Add("Accept", "application/xml, text/xml, application/wsdl+xml, */*;q=0.1")
+            fun _ buffer -> loadXml buffer
+        | SoapPost bytes ->
+            request.Method <- HttpMethod.Post
+            request.Headers.Add("Accept", "application/xml, text/xml, multipart/related, */*;q=0.1")
+            request.Headers.Add("SOAPAction", "")
+            request.Content <- new ByteArrayContent(bytes)
+            request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("text/xml; charset=UTF-8")
+            loadEnvelope
+
+    use response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult()
+    match int response.StatusCode with
+    // Only 307 and 308 preserve the method and SOAP body of a listMethods POST.
+    | 301 | 302 | 303 when request.Method = HttpMethod.Get -> Redirect (redirectTarget uri response.Headers.Location)
+    | 307 | 308 -> Redirect (redirectTarget uri response.Headers.Location)
+    | _ when response.IsSuccessStatusCode -> Document (readResponse response token parse)
+    | status -> invalidOp $"HTTP {status}."
+
+let private buildListMethodsRequest (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
+    use stream = new MemoryStream()
+    use writer = XmlWriter.Create(stream, XmlWriterSettings(Encoding = UTF8Encoding(false)))
     writer.WriteStartDocument()
     writer.WriteStartElement("soapenv", "Envelope", XmlNamespace.SoapEnv)
     writer.WriteAttributeString("xmlns", "soapenv", XmlNamespace.Xmlns, XmlNamespace.SoapEnv)
@@ -84,49 +122,46 @@ let buildRequest (writer: XmlWriter) (writeBody: unit -> unit) (client: XRoadMem
     writer.WriteEndElement()
     writer.WriteEndElement()
     writer.WriteStartElement("Body", XmlNamespace.SoapEnv)
-    writeBody()
+    writer.WriteElementString(service.ServiceCode, XmlNamespace.XRoad, "")
     writer.WriteEndElement()
     writer.WriteEndElement()
     writer.WriteEndDocument()
     writer.Flush()
+    stream.ToArray()
 
 type XRoadMember = { Code: string; Name: string; Subsystems: string list }
 type XRoadMemberClass = { Name: string; Members: XRoadMember list }
 
-/// Downloads and parses producer list for X-Road v6 security server.
-let downloadProducerList uri instance refresh =
-    // Read xml document from file and navigate to root element.
-    let doc = Uri(uri, $"listClients?xRoadInstance=%s{instance}") |> getFile refresh
+let private required (parent: XContainer) ns name =
+    match parent.Element(XName.Get(name, ns)) with
+    | null -> invalidOp $"Missing {name} in the security server response."
+    | node -> node
 
-    doc.Element(XName.Get("Envelope", XmlNamespace.SoapEnv))
-    |> Option.ofObj
-    |> Option.bind (fun x -> x.Element(XName.Get("Body", XmlNamespace.SoapEnv)) |> Option.ofObj)
-    |> Option.bind (fun x -> x.Element(XName.Get("Fault", XmlNamespace.SoapEnv)) |> Option.ofObj)
-    |> Option.map (fun x -> x.Element(XName.Get("faultstring")) |> Option.ofObj |> Option.map _.Value |> Option.defaultValue "Could not download producer list from security server")
-    |> Option.iter failwith
+let private identifier parent name = (required parent XmlNamespace.XRoadIdentifiers name).Value
 
-    let root = doc.Element(XName.Get("clientList", XmlNamespace.XRoad))
+let private parseProducers (doc: XDocument) =
+    let root = required doc XmlNamespace.XRoad "clientList"
     // Data structures to support recomposition to records.
     let subsystems = Dictionary<string * string, ISet<string>>()
     let members = Dictionary<string, ISet<string * string>>()
     // Collect data about members and subsystems.
     root.Elements(XName.Get("member", XmlNamespace.XRoad))
     |> Seq.iter (fun element ->
-        let id = element.Element(XName.Get("id", XmlNamespace.XRoad))
-        let memberClass = id.Element(XName.Get("memberClass", XmlNamespace.XRoadIdentifiers)).Value
-        let memberCode = id.Element(XName.Get("memberCode", XmlNamespace.XRoadIdentifiers)).Value
-        match id.Attribute(XName.Get("objectType", XmlNamespace.XRoadIdentifiers)).Value with
-        | "MEMBER" ->
-            let name = element.Element(XName.Get("name", XmlNamespace.XRoad)).Value
+        let id = required element XmlNamespace.XRoad "id"
+        let memberClass = identifier id "memberClass"
+        let memberCode = identifier id "memberCode"
+        match id.Attribute(XName.Get("objectType", XmlNamespace.XRoadIdentifiers)) |> Option.ofObj |> Option.map _.Value with
+        | Some "MEMBER" ->
+            let name = (required element XmlNamespace.XRoad "name").Value
             match members.TryGetValue(memberClass) with
             | true, lst -> lst.Add(name, memberCode) |> ignore
             | false, _ -> members.Add(memberClass, SortedSet<_>([name, memberCode]))
-        | "SUBSYSTEM" ->
-            let subsystemCode = id.Element(XName.Get("subsystemCode", XmlNamespace.XRoadIdentifiers)).Value
+        | Some "SUBSYSTEM" ->
+            let subsystemCode = identifier id "subsystemCode"
             match subsystems.TryGetValue((memberClass, memberCode)) with
             | true, lst -> lst.Add(subsystemCode) |> ignore
             | false, _ -> subsystems.Add((memberClass, memberCode), SortedSet<_>([subsystemCode]))
-        | x -> failwith $"Unexpected object type value `%s{x}`.")
+        | _ -> invalidOp "Unexpected object type in listClients.")
     // Compose records from previously collected data.
     members
     |> Seq.map (fun kvp ->
@@ -143,55 +178,119 @@ let downloadProducerList uri instance refresh =
     |> Seq.sortBy _.Name
     |> Seq.toList
 
-
-/// Downloads and parses central service list from X-Road v6 security server.
-let downloadCentralServiceList uri instance refresh =
-    // Read xml document from file and navigate to root element.
-    let doc = Uri(uri, $"listCentralServices?xRoadInstance=%s{instance}") |> getFile refresh
-    let root = doc.Element(XName.Get("centralServiceList", XmlNamespace.XRoad))
+let private parseCentralServices (doc: XDocument) =
+    let root = required doc XmlNamespace.XRoad "centralServiceList"
     // Collect data about available central services.
     root.Elements(XName.Get("centralService", XmlNamespace.XRoad))
-    |> Seq.map _.Element(XName.Get("serviceCode", XmlNamespace.XRoadIdentifiers)).Value
+    |> Seq.map (fun service -> identifier service "serviceCode")
     |> Seq.sortBy id
     |> Seq.toList
 
-/// Downloads and parses method list of selected service provider.
-let downloadMethodsList uri (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
-    let doc =
-        use stream = new MemoryStream()
-        use streamWriter = new StreamWriter(stream, utf8WithoutBom)
-        use writer = XmlWriter.Create(streamWriter)
-        (client, service) ||> buildRequest writer (fun _ -> writer.WriteElementString("listMethods", XmlNamespace.XRoad))
-        post stream uri
-    let envelope = doc.Element(XName.Get("Envelope", XmlNamespace.SoapEnv))
-    let body = envelope.Element(XName.Get("Body", XmlNamespace.SoapEnv))
-    let fault = body.Element(XName.Get("Fault", XmlNamespace.SoapEnv))
-    if not (isNull fault) then
-        let code = fault.Element(XName.Get("faultcode")) |> Option.ofObj |> Option.fold (fun _ x -> x.Value) ""
-        let text = fault.Element(XName.Get("faultstring")) |> Option.ofObj |> Option.fold (fun _ x -> x.Value) ""
-        failwith $"Opration resulted with error: FaultCode: %s{code}; FaultString: %s{text}"
-    body.Element(XName.Get("listMethodsResponse", XmlNamespace.XRoad)).Elements(XName.Get("service", XmlNamespace.XRoad))
+let private parseMethods (doc: XDocument) =
+    let envelope = required doc XmlNamespace.SoapEnv "Envelope"
+    let body = required envelope XmlNamespace.SoapEnv "Body"
+    let response = required body XmlNamespace.XRoad "listMethodsResponse"
+    response.Elements(XName.Get("service", XmlNamespace.XRoad))
     |> Seq.map (fun service ->
         XRoadServiceIdentifier(
             XRoadMemberIdentifier(
-                service.Element(XName.Get("xRoadInstance", XmlNamespace.XRoadIdentifiers)).Value,
-                service.Element(XName.Get("memberClass", XmlNamespace.XRoadIdentifiers)).Value,
-                service.Element(XName.Get("memberCode", XmlNamespace.XRoadIdentifiers)).Value,
+                identifier service "xRoadInstance",
+                identifier service "memberClass",
+                identifier service "memberCode",
                 service.Element(XName.Get("subsystemCode", XmlNamespace.XRoadIdentifiers)) |> Option.ofObj |> Option.map _.Value |> Option.defaultValue ""
             ),
-            service.Element(XName.Get("serviceCode", XmlNamespace.XRoadIdentifiers)).Value,
+            identifier service "serviceCode",
             service.Element(XName.Get("serviceVersion", XmlNamespace.XRoadIdentifiers)) |> Option.ofObj |> Option.map _.Value |> Option.defaultValue ""
         )
     )
     |> Seq.toList
 
-let getXDocument (uri: Uri) =
-    if uri.Scheme.ToLower() = "https" then
-        let request = uri |> createRequest
-        use response = request.GetResponse()
-        use responseStream = response.GetResponseStream()
-        XDocument.Load(responseStream)
-    else XDocument.Load(uri.ToString())
+/// One client per provider. A single deadline covers all redirects and the response body.
+type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
+    let timeout = defaultArg timeout (TimeSpan.FromSeconds(10.))
+    let lifetime = new CancellationTokenSource()
+    let client =
+        let handler = handler |> Option.defaultWith (fun () -> new HttpClientHandler())
+        handler.AllowAutoRedirect <- false
+        handler.UseCookies <- false
+        // The linked deadline below covers every hop and the body, even after headers arrive.
+        new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+    let maxCachedLists = 8
+    let producers = Dictionary<string, XRoadMemberClass list>()
+    let centralServices = Dictionary<string, string list>()
+
+    let download (operation: string) (uri: Uri) request =
+        if uri.Scheme <> "http" && uri.Scheme <> "https" then
+            invalidOp $"{operation} requires an HTTP or HTTPS address."
+        let context = $"{operation} at {origin uri}"
+        if uri.UserInfo <> "" then invalidOp $"{context}: credentials in the address are not supported."
+        use deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, CancellationToken.None)
+        deadline.CancelAfter(timeout)
+        let rec follow remaining target =
+            match send client deadline.Token request target with
+            | Redirect _ when remaining = 0 -> invalidOp "Too many redirects."
+            | Redirect next -> follow (remaining - 1) next
+            | Document document -> target, document
+        try follow 5 uri
+        with
+        | _ when lifetime.IsCancellationRequested -> raise (OperationCanceledException($"{context}: download cancelled."))
+        | _ when deadline.IsCancellationRequested -> raise (TimeoutException($"{context}: download timed out."))
+        | :? HttpRequestException | :? IOException ->
+            let hint = if uri.Scheme = "https" then " Check the server's TLS certificate and connectivity." else ""
+            raise (HttpRequestException($"{context}: request failed.{hint}"))
+        | :? XmlException as e -> invalidOp $"{context}: invalid XML at line {e.LineNumber}, column {e.LinePosition}."
+        | :? InvalidOperationException as e -> invalidOp $"{context}: {e.Message}"
+
+    let discover operation uri request parse =
+        let _, doc = download operation uri request
+        if doc.Root.Name = XName.Get("Envelope", XmlNamespace.SoapEnv) then
+            let soapBody = required doc.Root XmlNamespace.SoapEnv "Body"
+            if not (isNull (soapBody.Element(XName.Get("Fault", XmlNamespace.SoapEnv)))) then
+                invalidOp $"{operation} at {origin uri}: the security server returned a SOAP fault."
+        parse doc
+
+    let getList (cache: Dictionary<string, 'a>) operation (uri: Uri) (instance: string) refresh parse =
+        let address = Uri(uri, $"{operation}?xRoadInstance={Uri.EscapeDataString(instance)}")
+        let key = address.AbsoluteUri
+        match lock cache (fun () -> cache.TryGetValue(key)) with
+        | true, result when not refresh -> result
+        | _ ->
+            let result = discover operation address Get parse
+            lock cache (fun () ->
+                // A refresh may have completed while this request was in flight.
+                match cache.TryGetValue(key) with
+                | true, current when not refresh -> current
+                | _ when lifetime.IsCancellationRequested -> result
+                | _ ->
+                    if cache.Count >= maxCachedLists && not (cache.ContainsKey(key)) then
+                        cache.Remove(Seq.head cache.Keys) |> ignore
+                    cache[key] <- result
+                    result)
+
+    member _.ListClients uri instance refresh =
+        getList producers "listClients" uri instance refresh parseProducers
+
+    member _.ListCentralServices uri instance refresh =
+        getList centralServices "listCentralServices" uri instance refresh parseCentralServices
+
+    member _.ListMethods uri clientId producerId =
+        let service = XRoadServiceIdentifier(producerId, "listMethods")
+        discover service.ServiceCode uri (SoapPost (buildListMethodsRequest clientId service)) parseMethods
+
+    member _.LoadDocument name (uri: Uri) =
+        if uri.IsFile then
+            use stream = File.OpenRead(uri.LocalPath)
+            uri, loadXml stream
+        else download name uri Get
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not lifetime.IsCancellationRequested then
+                lifetime.Cancel()
+                client.Dispose()
+                lifetime.Dispose()
+                lock producers producers.Clear
+                lock centralServices centralServices.Clear
 
 /// Check if given uri is valid network location or file path in local file system.
 let resolveUri uri =
@@ -201,4 +300,4 @@ let resolveUri uri =
         let fullPath = FileInfo(uri).FullName
         match File.Exists(fullPath) with
         | true -> Uri(fullPath)
-        | _ -> failwith $"Cannot resolve url location `%s{uri}`"
+        | _ -> failwith "Cannot resolve the service description. Specify an existing file or a valid URL."

@@ -31,12 +31,18 @@ module internal Helpers =
     let toStaticParams def =
         def |> List.map (fun (parameter: ProvidedStaticParameter, doc) -> parameter.AddXmlDoc(doc); parameter)
 
+    let createHttpClient (provider: TypeProviderForNamespaces) =
+        let http = new Http.Client()
+        provider.Disposing.Add(fun _ -> (http :> IDisposable).Dispose())
+        http
+
 [<TypeProvider>]
 type XRoadInstanceProvider (config: TypeProviderConfig) as this =
     inherit TypeProviderForNamespaces (config, assemblyReplacementMap=[("FSharp.Data.XRoad.DesignTime", "FSharp.Data.XRoad")], addDefaultProbingLocation=true)
 
     let ns = "FSharp.Data.XRoad"
     let asm = Assembly.GetExecutingAssembly()
+    let http = createHttpClient this
 
     // check we contain a copy of runtime files, and are not referencing the runtime DLL
     do assert (typeof<XRoadMemberIdentifier>.Assembly.GetName().Name = asm.GetName().Name)
@@ -45,6 +51,11 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         let field = ProvidedField.Literal("<Note>", typeof<string>, message)
         field.AddXmlDoc(message)
         upcast field
+
+    let addDiscovery (parent: ProvidedTypeDefinition) discover =
+        parent.AddMembersDelayed(fun () ->
+            try discover ()
+            with e -> [createNoteField e.Message])
 
     let createServiceTy securityServerUri (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) =
         let versionSuffix = serviceId.ServiceVersion |> strToOption |> Option.map (sprintf "/%s") |> Option.defaultValue ""
@@ -68,11 +79,13 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         ])
         serviceTy
 
-    let getServicesFromOwner securityServerUri clientId (ownerId: XRoadMemberIdentifier) =
-        try
-            Http.downloadMethodsList (Uri(securityServerUri)) clientId (XRoadServiceIdentifier(ownerId, "listMethods"))
-            |> List.map (fun serviceId -> createServiceTy securityServerUri clientId serviceId :> MemberInfo)
-        with e -> [e.ToString() |> createNoteField]
+    let createServicesType securityServerUri clientId (ownerId: XRoadMemberIdentifier) =
+        let servicesTy = ProvidedTypeDefinition("Services", Some typeof<obj>, hideObjectMethods=true)
+        servicesTy.AddXmlDoc($"Services defined for {ownerId}.")
+        addDiscovery servicesTy (fun () ->
+            http.ListMethods (Uri(securityServerUri)) clientId ownerId
+            |> List.map (fun serviceId -> createServiceTy securityServerUri clientId serviceId :> MemberInfo))
+        servicesTy
 
     let createXRoadSubsystemType securityServerUri clientId (subsystemId: XRoadMemberIdentifier) =
         let xRoadInstance, memberClass, memberCode, subsystemCode = (subsystemId.XRoadInstance, subsystemId.MemberClass, subsystemId.MemberCode, subsystemId.SubsystemCode)
@@ -83,13 +96,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, memberClass, memberCode, subsystemCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, subsystemId.ToString()) :> MemberInfo
 
-            match getServicesFromOwner securityServerUri clientId subsystemId with
-            | [] -> ()
-            | services ->
-                let servicesTy = ProvidedTypeDefinition("Services", Some typeof<obj>, hideObjectMethods=true)
-                servicesTy.AddXmlDoc(sprintf "Services defined for subsystem %s." subsystemCode)
-                servicesTy.AddMembers(services)
-                yield servicesTy :> MemberInfo
+            yield createServicesType securityServerUri clientId subsystemId :> MemberInfo
         ])
         subsystemTy
 
@@ -104,13 +111,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode).ToString()) :> MemberInfo
 
-            match getServicesFromOwner securityServerUri clientId xRoadMemberId with
-            | [] -> ()
-            | services ->
-                let servicesTy = ProvidedTypeDefinition("Services", Some typeof<obj>, hideObjectMethods=true)
-                servicesTy.AddXmlDoc(sprintf "Services defined for X-Road member %s (%s)." xRoadMember.Name xRoadMember.Code)
-                servicesTy.AddMembers(services)
-                yield servicesTy :> MemberInfo
+            yield createServicesType securityServerUri clientId xRoadMemberId :> MemberInfo
 
             match xRoadMember.Subsystems with
             | [] -> ()
@@ -140,33 +141,26 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
     let createProducersType securityServerUri clientId xRoadInstance forceRefresh =
         let producersTy = ProvidedTypeDefinition("Producers", Some typeof<obj>, hideObjectMethods=true)
         producersTy.AddXmlDoc("All available producers in particular v6 X-Road instance.")
-        producersTy.AddMembersDelayed (fun _ ->
-            try
-                Http.downloadProducerList (Uri(securityServerUri)) xRoadInstance forceRefresh
-                |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType securityServerUri clientId xRoadInstance xRoadMemberClass :> MemberInfo)
-            with e -> [e.ToString() |> createNoteField]
-        )
+        addDiscovery producersTy (fun () ->
+            http.ListClients (Uri(securityServerUri)) xRoadInstance forceRefresh
+            |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType securityServerUri clientId xRoadInstance xRoadMemberClass :> MemberInfo))
         producersTy
 
     let createCentralServicesType securityServerUri xRoadInstance forceRefresh =
         let centralServicesTy = ProvidedTypeDefinition("CentralServices", Some typeof<obj>, hideObjectMethods=true)
         centralServicesTy.AddXmlDoc("All available central services in particular v6 X-Road instance.")
-        centralServicesTy.AddMembersDelayed (fun _ ->
-            try
-                match Http.downloadCentralServiceList securityServerUri xRoadInstance forceRefresh with
-                | [] -> [createNoteField "No central services are listed in this X-Road instance."]
-                | services ->
-                    services |> List.map (fun serviceCode ->
-                        let centralServiceType = ProvidedTypeDefinition(serviceCode, Some typeof<obj>, hideObjectMethods=true)
-                        centralServiceType.AddMembersDelayed(fun _ -> [
-                            yield ProvidedField.Literal("Name", typeof<string>, serviceCode) :> MemberInfo
-                            yield ProvidedProperty("Identifier", typeof<XRoadCentralServiceIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadCentralServiceIdentifier(xRoadInstance, serviceCode) @@>)) :> MemberInfo
-                            yield ProvidedField.Literal("IdentifierString", typeof<obj>, XRoadCentralServiceIdentifier(xRoadInstance, serviceCode).ToString()) :> MemberInfo
-                        ])
-                        upcast centralServiceType
-                    )
-            with e -> [e.ToString() |> createNoteField]
-        )
+        addDiscovery centralServicesTy (fun () ->
+            match http.ListCentralServices securityServerUri xRoadInstance forceRefresh with
+            | [] -> [createNoteField "No central services are listed in this X-Road instance."]
+            | services ->
+                services |> List.map (fun serviceCode ->
+                    let centralServiceType = ProvidedTypeDefinition(serviceCode, Some typeof<obj>, hideObjectMethods=true)
+                    centralServiceType.AddMembersDelayed(fun _ -> [
+                        yield ProvidedField.Literal("Name", typeof<string>, serviceCode) :> MemberInfo
+                        yield ProvidedProperty("Identifier", typeof<XRoadCentralServiceIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadCentralServiceIdentifier(xRoadInstance, serviceCode) @@>)) :> MemberInfo
+                        yield ProvidedField.Literal("IdentifierString", typeof<obj>, XRoadCentralServiceIdentifier(xRoadInstance, serviceCode).ToString()) :> MemberInfo
+                    ])
+                    upcast centralServiceType))
         centralServicesTy
 
     let createServerInstanceType typeName (ArrayOf3 (securityServerUriString: string, clientIdentifierString: string, forceRefresh: bool)) =
@@ -241,6 +235,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
     do assert (typeof<XRoadMemberIdentifier>.Assembly.GetName().Name = asm.GetName().Name)
 
     let typeCache = ConcurrentDictionary<string, ProvidedTypeDefinition>()
+    let http = createHttpClient this
 
     let generateServiceType typeName (schema: ProducerDescription) =
         let asm = ProvidedAssembly()
@@ -260,14 +255,14 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
             let serviceId = XRoadServiceIdentifier.Parse(serviceId)
             use stream = openWsdlStream securityServerUri clientId serviceId
             let document = XDocument.Load(stream)
-            ProducerDescription.Load(document, languageCode, filter)
+            ProducerDescription.Load(http, document, languageCode, filter, securityServerUri = Uri(securityServerUri))
         )
 
     let generateInstanceUsingServiceDescription typeName (ArrayOf3 (uri: string, languageCode: string, filter: string)) =
         let key = sprintf "%s:%s:%s:%s" typeName uri languageCode filter
         reloadOrGenerateServiceType key typeName (fun _ ->
             let filter = filter |> parseOperationFilters
-            ProducerDescription.Load(Http.resolveUri uri, languageCode, filter)
+            ProducerDescription.Load(http, Http.resolveUri uri, languageCode, filter)
         )
 
     let computeHash =
@@ -281,7 +276,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         let key = sprintf "%s:%s:%s:%s" typeName (computeHash input) languageCode filter
         reloadOrGenerateServiceType key typeName (fun _ ->
             let filter = filter |> parseOperationFilters
-            ProducerDescription.Load(XDocument.Parse(input), languageCode, filter)
+            ProducerDescription.Load(http, XDocument.Parse(input), languageCode, filter)
         )
 
     let metaServiceStaticParameters = [

@@ -85,8 +85,8 @@ type SchemaName =
             | SchemaType(name) -> name
     override this.ToString() =
         match this with
-        | SchemaElement(name) -> $"SchemaElement(%A{name})"
-        | SchemaType(name) -> $"SchemaType(%A{name})"
+        | SchemaElement(name) -> $"SchemaElement({Xml.diagnosticXName name})"
+        | SchemaType(name) -> $"SchemaType({Xml.diagnosticXName name})"
 
 /// WSDL and SOAP binding style.
 type BindingStyle =
@@ -96,7 +96,7 @@ type BindingStyle =
         match node |> Xml.attr (XName.Get("style")) with
         | Some("document") -> Document
         | Some("rpc") -> Rpc
-        | Some(v) -> failwith $"Unknown binding style value `%s{v}`"
+        | Some _ -> failwith "SOAP binding `style` must be `document` or `rpc`."
         | None -> defaultArg defValue Document
 
 /// Service method parameters for X-Road operations.
@@ -204,13 +204,16 @@ let private parseMessageName name (element: XElement) =
     |> Xml.reqAttr (XName.Get("message"))
     |> Xml.parseXName messageElement
 
+let private requireLocalNamespace kind targetNamespace (name: XName) =
+    if name.NamespaceName <> targetNamespace then
+        failwith $"The WSDL {kind} `{name.LocalName}` refers to an unsupported external namespace."
+
 /// Locate message element definition in WSDL document.
 /// http://www.w3.org/TR/wsdl#_messages
 let private findMessageElement definitions (name: XName) =
     // Default namespace for messages
     let targetNamespace = definitions |> Xml.attrOrDefault (XName.Get("targetNamespace")) ""
-    if name.NamespaceName <> targetNamespace then
-        failwith $"External messages are not supported yet! [{name}]"
+    requireLocalNamespace "message" targetNamespace name
     definitions.Elements(XName.Get("message", XmlNamespace.Wsdl))
     |> Seq.find (fun el -> (el |> Xml.reqAttr (XName.Get("name"))) = name.LocalName)
 
@@ -224,7 +227,7 @@ let private parseAbstractParts msgName (abstractDef: XElement) =
         match (elem |> Xml.attr (XName.Get("element"))), (elem |> Xml.attr (XName.Get("type"))) with
         | Some el, _ -> name, SchemaElement(Xml.parseXName elem el)
         | _, Some tp -> name, SchemaType(Xml.parseXName elem tp)
-        | _ -> failwith $"Unknown element or type for message %s{msgName} part %s{name}")
+        | _ -> failwith $"Unknown element or type for message `{msgName}` part `{Xml.diagnosticName name}`.")
     |> Map.ofSeq
 
 // Get encoding style used if any, and namespace for root element in RPC binding style.
@@ -232,7 +235,7 @@ let private getEncodingAndNamespace element =
     match element |> Xml.reqAttr (XName.Get("use")) with
     | "literal" -> None, None
     | "encoded" -> Some(element |> Xml.reqAttr (XName.Get("encodingStyle"))), element |> Xml.attr (XName.Get("namespace"))
-    | encoding -> failwith $"Unexpected use attribute value `%s{encoding}`"
+    | _ -> failwith "SOAP `use` must be `literal` or `encoded`."
 
 /// Parse primary operation parameters (operation body).
 /// http://www.w3.org/TR/wsdl#_soap:body
@@ -289,6 +292,9 @@ let private parseBindingParts (binding: XElement) =
         | _ -> (bd,hd,mp)
         ) (None, [], [])
 
+let private missingPart messageName partName =
+    failwith $"Message `{messageName}` does not contain part `{Xml.diagnosticName partName}`."
+
 /// Partition all message parts into body and header components.
 let private partitionMessageParts (abstractParts: Map<_,_>)  bodyPart contentParts headerParts messageName definitions abstractDef =
     let contentParts =
@@ -296,7 +302,7 @@ let private partitionMessageParts (abstractParts: Map<_,_>)  bodyPart contentPar
         |> List.map (fun part ->
             match abstractParts.TryFind part.Part with
             | Some _ -> part.Part
-            | None -> failwith $"Message `%s{messageName}` does not contain part `%s{part.Part}`.")
+            | None -> missingPart messageName part.Part)
     let parts =
         headerParts
         |> List.map (fun part ->
@@ -307,7 +313,7 @@ let private partitionMessageParts (abstractParts: Map<_,_>)  bodyPart contentPar
                 match parts.TryFind part.Part with
                 | Some(value) when isXRoadHeader value.XName -> Choice2Of3(part.Part)
                 | Some _ -> Choice3Of3(part.Part)
-                | None -> failwith $"Message %s{part.Message.LocalName} does not contain part %s{part.Part}")
+                | None -> missingPart part.Message.LocalName part.Part)
     let hdr = parts |> List.choose (fun x -> match x with Choice1Of3(x) -> Some(x) | _ -> None)
     let reqHdr = parts |> List.choose (fun x -> match x with Choice2Of3(x) -> Some(x) | _ -> None)
     let excludedParts = List.concat [ contentParts; hdr ]
@@ -343,7 +349,7 @@ let private parseOperationMessage style (binding: XElement) definitions abstract
             |> Option.map (fun enc ->
                 match enc with
                 | XmlNamespace.SoapEnc -> XName.Get(opName, (part.Namespace |> Option.defaultValue ns))
-                | _ -> failwith $"Unknown encoding style `%s{enc}` for `%s{msgName}` operation SOAP:body.")
+                | _ -> failwith $"Unsupported SOAP body encoding style for message `{msgName}`.")
         | None -> failwith $"X-Road operation binding `%s{msgName}` doesn't define SOAP:body."
     // Build service parameters.
     let expectedBodyParts, requiredHeaders =
@@ -354,12 +360,12 @@ let private parseOperationMessage style (binding: XElement) definitions abstract
             match abstractParts.TryFind partName with
             | Some(SchemaElement(name)) -> { Name = name; Type = None }
             | Some(SchemaType(name)) -> { Name = XName.Get(partName); Type = Some(name) }
-            | None -> failwith $"Message `%s{msgName}` does not contain part `%s{partName}`.")
+            | None -> missingPart msgName partName)
     // Body parts should be described uniformly.
     let numTypes = parameters |> List.filter _.Type.IsNone |> List.length
     let numElements = parameters |> List.filter _.Type.IsSome |> List.length
     if numTypes > 0 && numElements > 0 then
-        failwith $"Mixing type and element parts in operation message (%s{opName}) is not acceptable."
+        failwith $"Mixing type and element parts in operation message `{Xml.diagnosticName opName}` is not acceptable."
     // Service request input or output parameters.
     let content = {
         HasMultipartContent = contentParts |> List.isEmpty |> not
@@ -377,7 +383,7 @@ let private parseOperationMessage style (binding: XElement) definitions abstract
         match content with
         | { Parameters = [ { Type = Some _ } ] } -> DocLiteralBody(content)
         | { Parameters = { Type = Some _ } :: _ } ->
-            failwith $"Document literal style can have exactly 1 type part in operation message (%s{opName})."
+            failwith $"Document literal style can have exactly 1 type part in operation message `{Xml.diagnosticName opName}`."
         | { Parameters = [ { Name = name; Type = None } ] } -> DocLiteralWrapped(name, content)
         | _ -> DocLiteral(content)
     | Rpc, Some(value) -> RpcEncoded(value, content)
@@ -405,7 +411,7 @@ let private parseOperation languageCode filter operation (portType: XElement) de
             |> Seq.tryFind (fun op -> (op |> Xml.reqAttr (XName.Get("name"))) = name)
         match abstractOperation with
         | Some(op) -> op
-        | None -> failwith $"Unable to find abstract definition for operation `%s{name}` binding."
+        | None -> failwith $"Unable to find abstract definition for operation `{Xml.diagnosticName name}` binding."
     // Parse parameters for message input or output parameters.
     let parseParameters direction =
         let message = abstractDesc |> parseMessageName direction |> findMessageElement definitions
@@ -426,16 +432,14 @@ let private parseBinding languageCode operationFilter definitions (bindingName: 
     // Default namespace for operations
     let targetNamespace = definitions |> Xml.attrOrDefault (XName.Get("targetNamespace")) ""
     // Find binding element in current document
-    if bindingName.NamespaceName <> targetNamespace then
-        failwith $"External namespaces are not yet supported! Given %s{bindingName.NamespaceName}."
+    requireLocalNamespace "binding" targetNamespace bindingName
     let binding =
         definitions.Elements(XName.Get("binding", XmlNamespace.Wsdl))
         |> Seq.find (fun el -> (el |> Xml.reqAttr (XName.Get("name"))) = bindingName.LocalName)
     // Find portType element in current document for abstract part definitions.
     let portTypeName = binding |> Xml.reqAttr (XName.Get("type")) |> Xml.parseXName binding
     let ns = portTypeName.NamespaceName
-    if ns <> targetNamespace then
-        failwith $"External namespaces are not yet supported! Given %s{portTypeName.NamespaceName}."
+    requireLocalNamespace "port type" targetNamespace portTypeName
     let portType =
         definitions.Elements(XName.Get("portType", XmlNamespace.Wsdl))
         |> Seq.find (fun el -> (el |> Xml.reqAttr (XName.Get("name"))) = portTypeName.LocalName)
@@ -449,7 +453,7 @@ let private parseBinding languageCode operationFilter definitions (bindingName: 
             let transport = soapBinding |> Xml.attrOrDefault (XName.Get("transport")) ""
             // X-Road specification allows only HTTP transport.
             if transport <> XmlNamespace.Http then
-                failwith $"Only HTTP transport is allowed. Specified %s{transport}"
+                failwith $"The SOAP binding `{bindingName.LocalName}` must use HTTP transport."
             bindingStyle
     // Parse individual operations from current binding element.
     let methods =
@@ -480,7 +484,7 @@ let private parsePortBinding languageCode operationFilter definitions element =
 /// Parse all service elements defined as immediate child elements of current element.
 /// http://www.w3.org/TR/wsdl#_services
 let parseServices languageCode operationFilter (definitions: XElement) =
-    let targetNamespace = XNamespace.Get(definitions.Attribute(XName.Get("targetNamespace")).Value)
+    let targetNamespace = XNamespace.Get(Xml.reqAttr (XName.Get("targetNamespace")) definitions)
     definitions.Elements(XName.Get("service", XmlNamespace.Wsdl))
     |> Seq.map (fun service ->
         let ports =

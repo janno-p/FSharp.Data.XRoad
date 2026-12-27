@@ -2,12 +2,15 @@
 
   <PropertyGroup>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <!-- The test host supplies a fixed set of references without the compiler's internal tcImports. -->
+    <DefineConstants>$(DefineConstants);DISABLE_TypeProviderConfigFix</DefineConstants>
     <OutputType>Exe</OutputType>
     <TargetFrameworks>net11.0</TargetFrameworks>
     <TargetFrameworks Condition="'$(OS)' == 'Windows_NT'">net472;$(TargetFrameworks)</TargetFrameworks>
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net472'" />
     <Compile Include="..\..\paket-files\fsprojects\FSharp.TypeProviders.SDK\src\ProvidedTypes.fsi">
       <Link>paket-files/ProvidedTypes.fsi</Link>
     </Compile>
@@ -25,8 +28,10 @@
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Http.fs" />
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Schema.fs" />
     <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.Builder.fs" />
+    <Compile Include="..\..\src\FSharp.Data.XRoad.DesignTime\FSharp.Data.XRoad.DesignTime.fs" />
     <Compile Include="..\SoapServer.fs" />
     <Compile Include="Common.fs" />
+    <Compile Include="Downloads.fs" />
     <Compile Include="Library.fs" />
     <None Include="paket.references" />
   </ItemGroup>

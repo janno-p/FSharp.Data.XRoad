@@ -9,24 +9,24 @@ open System.Xml.Linq
 module XsdTypes =
     let anyType = XName.Get("anyType", XmlNamespace.Xsd)
 
-/// Extract numerical bound limits from current element.
-let readBoundsValue name node =
-    match node |> Xml.attr name with
-    | Some("unbounded") -> UInt32.MaxValue
-    | Some(x) -> UInt32.Parse(x)
-    | _ -> 1u
-
 /// General function for reading typed values from attributes with unqualified name.
 let readValue fparse name defValue node =
     match node |> Xml.attr (XName.Get(name)) with
-    | Some(v) -> fparse(v)
+    | Some value ->
+        try fparse value
+        with :? FormatException | :? OverflowException ->
+            failwith $"Invalid `{name}` attribute on `{node.Name.LocalName}`."
     | _ -> defValue
 
+/// Extract numerical bound limits from current element.
+let readBoundsValue name node =
+    readValue (function "unbounded" -> UInt32.MaxValue | value -> UInt32.Parse(value)) name 1u node
+
 /// Read minOccurs value from current element, use default value 1 if attribute is missing.
-let readMinOccurs: XElement -> uint32 = readBoundsValue (XName.Get("minOccurs"))
+let readMinOccurs: XElement -> uint32 = readBoundsValue "minOccurs"
 
 /// Read maxOccurs value from current element, use default value 1 if attribute is missing.
-let readMaxOccurs: XElement -> uint32 = readBoundsValue (XName.Get("maxOccurs"))
+let readMaxOccurs: XElement -> uint32 = readBoundsValue "maxOccurs"
 
 /// Read boolean value from attribute.
 let readBoolean name node = readValue Boolean.Parse name false node
@@ -42,11 +42,11 @@ let readNillable: XElement -> bool = readBoolean "nillable"
 
 /// Helper method for parsing to notify about erroneous schema element definitions.
 let notExpectedIn containerName (node: XElement) =
-    failwith $"Element %A{node.Name} inside %s{containerName} element was not expected at the current position!"
+    failwith $"Unexpected element `{node.Name.LocalName}` inside `{containerName}`."
 
 /// Helper method for parsing to notify about schema element definition constructs which are not yet supported.
 let notImplementedIn containerName (node: XElement) =
-    failwith $"Element %A{node.Name} inside %s{containerName} element is not implemented yet."
+    failwith $"Unsupported element `{node.Name.LocalName}` inside `{containerName}`."
 
 /// Describes attribute usage.
 type AttributeUse =
@@ -59,7 +59,7 @@ type AttributeUse =
             | "optional" -> Optional
             | "prohibited" -> Prohibited
             | "required" -> Required
-            | x -> failwith $"Invalid attribute use value %s{x}"
+            | _ -> failwith "Attribute `use` must be `optional`, `prohibited` or `required`."
 
 type WhiteSpaceHandling =
     | Collapse
@@ -72,8 +72,13 @@ module WhiteSpaceHandling =
         | Some "collapse" -> Collapse
         | Some "preserve" -> Preserve
         | Some "replace" -> Replace
-        | Some x -> failwith $"Invalid whiteSpace value %s{x}"
-        | None -> failwith "Restriction `whiteSpace` must have value `collapse`|`preserve`|`replace`."
+        | _ -> failwith "Restriction `whiteSpace` must have value `collapse`, `preserve` or `replace`."
+
+// Dictionary.Add can include the entire namespace URI in its duplicate-key exception.
+let private addDefinition (definitions: IDictionary<XName, 'T>) name definition =
+    if definitions.ContainsKey(name) then
+        invalidOp $"Duplicate XML schema definition `{name.LocalName}`."
+    definitions.Add(name, definition)
 
 type SimpleTypeDefinition =
     | TypeSpec of SimpleTypeSpec
@@ -337,11 +342,14 @@ and SchemaNode =
     /// Merge schema node with another defining same namespace.
     member this.Merge(other: SchemaNode) =
         // Local declarations already carry the qualification resolved in their own schema.
-        other.Attributes |> Seq.iter this.Attributes.Add
-        other.Elements |> Seq.iter this.Elements.Add
-        other.Types |> Seq.iter this.Types.Add
-        other.AttributeGroups |> Seq.iter this.AttributeGroups.Add
-        other.ElementGroups |> Seq.iter this.ElementGroups.Add
+        let merge target source =
+            for KeyValue(name, definition) in source do
+                addDefinition target name definition
+        merge this.Attributes other.Attributes
+        merge this.Elements other.Elements
+        merge this.Types other.Types
+        merge this.AttributeGroups other.AttributeGroups
+        merge this.ElementGroups other.ElementGroups
     /// Initializes empty SchemaNode from given `schema` node.
     static member FromNode(node) =
         { QualifiedAttributes = node |> Xml.isQualified (XName.Get("attributeFormDefault"))
@@ -478,14 +486,10 @@ module Parser =
             | Xsd "group", _ ->
                 match node |> Xml.attr (XName.Get "ref") with
                 | Some ref ->
-                    let name =
-                        match ref.Split(':') with
-                        | [| nm |] -> XName.Get(nm, node.GetDefaultNamespace().NamespaceName)
-                        | [| pr; nm |] -> XName.Get(nm, node.GetNamespaceOfPrefix(pr).NamespaceName)
-                        | _ -> failwith $"Invalid `ref` (%s{ref})"
+                    let name = Xml.parseXName node ref
                     match schema.ElementGroups.TryGetValue(name) with
                     | true, eg -> Content, { spec with Content = spec.Content @ [Group eg] }
-                    | _ -> failwith $"Global `group` was not found (%s{ref})"
+                    | _ -> failwith $"Global group `{name.LocalName}` was not found."
                 | None ->
                     Content, { spec with Content = spec.Content @ [Group(parseElementGroup schema node)] }
             | Xsd "sequence", _ ->
@@ -525,11 +529,11 @@ module Parser =
         | Some value ->
             let ns, name = match value.Split(':') with
                                | [| local |] -> node.GetDefaultNamespace().NamespaceName, local
-                               | [| prefix; local |] -> node.GetNamespaceOfPrefix(prefix).NamespaceName, local
-                               | _ -> failwith $"Invalid array type: %A{value}"
+                               | [| prefix; local |] -> Xml.resolvePrefix node prefix, local
+                               | _ -> failwith "Invalid qualified name in `arrayType`."
             match System.Text.RegularExpressions.Regex.Match(name, @"^(\w+)(\[\])+$") with
             | m when m.Success -> Some(XName.Get(m.Groups[1].Value, ns), m.Groups[2].Captures.Count)
-            | _ -> failwith $"Invalid array type: %A{value}"
+            | _ -> failwith "Expected an array type such as `xs:string[]` in `arrayType`."
         | _ -> None
 
     and private parseAttributeTypeDefinition name (node : XElement) : SimpleTypeDefinition =
@@ -550,7 +554,7 @@ module Parser =
             | Some(typ) ->
                 SimpleTypeDefinition.TypeSpec typ
             | _ ->
-                failwith $"Attribute element %s{name} type definition is missing."
+                failwith $"Attribute `{Xml.diagnosticName name}` is missing its type definition."
 
     and private parseGlobalAttribute (schema : SchemaNode) (node : XElement) : GlobalAttributeDefinition =
         let name = node |> Xml.reqAttr (XName.Get("name"))
@@ -767,11 +771,7 @@ module Parser =
             match node |> Xml.attr(XName.Get("memberTypes")) with
             | Some(str) ->
                 str.Split(' ')
-                |> Array.map (fun x ->
-                    match x.Split(':') with
-                    | [| name |] -> XName.Get(name)
-                    | [| ns; name |] -> XName.Get(name, node.GetNamespaceOfPrefix(ns).NamespaceName)
-                    | _ -> failwith $"Invalid member type name %s{x}")
+                |> Array.map (Xml.parseXNameWithDefault XNamespace.None node)
                 |> List.ofArray
             | None -> []
           MemberTypes =
@@ -838,20 +838,20 @@ module Parser =
             | Xsd "complexType", _ ->
                 let name = node |> Xml.reqAttr (XName.Get("name"))
                 let typ = parseComplexType schemaNode node
-                snode.Types.Add(XName.Get(name, snode.TargetNamespace.NamespaceName), Choice1Of2 typ)
+                addDefinition snode.Types (snode.TargetNamespace + name) (Choice1Of2 typ)
                 TypeSpec, snode, includes, imports
             | Xsd "element", _ ->
                 let element = parseGlobalElement schemaNode node
-                snode.Elements.Add(XName.Get(element.Name, element.Namespace), element)
+                addDefinition snode.Elements (XName.Get(element.Name, element.Namespace)) element
                 TypeSpec, snode, includes, imports
             | Xsd "simpleType", _ ->
                 let name = node |> Xml.reqAttr (XName.Get("name"))
                 let typ = parseSimpleType node
-                snode.Types.Add(XName.Get(name, snode.TargetNamespace.NamespaceName), Choice2Of2 typ)
+                addDefinition snode.Types (snode.TargetNamespace + name) (Choice2Of2 typ)
                 TypeSpec, snode, includes, imports
             | Xsd "attribute", _ ->
                 let attribute = parseGlobalAttribute schemaNode node
-                snode.Attributes.Add(XName.Get(attribute.Name, attribute.Namespace), attribute)
+                addDefinition snode.Attributes (XName.Get(attribute.Name, attribute.Namespace)) attribute
                 TypeSpec, snode, includes, imports
             | Xsd "attributeGroup", _ ->
                 let ag = node |> parseAttributeGroup schemaNode
@@ -859,14 +859,10 @@ module Parser =
                 | Some _, Some _ ->
                     failwith $"Name and ref attributes cannot both be present (%A{node.Name.LocalName})"
                 | Some(name), None ->
-                    snode.AttributeGroups.Add(XName.Get(name, snode.TargetNamespace.NamespaceName), ag)
+                    addDefinition snode.AttributeGroups (snode.TargetNamespace + name) ag
                 | None, Some(ref) ->
-                    let name =
-                        match ref.Split(':') with
-                        | [| nm |] -> XName.Get(nm, snode.TargetNamespace.NamespaceName)
-                        | [| pr; nm |] -> XName.Get(nm, node.GetNamespaceOfPrefix(pr).NamespaceName)
-                        | _ -> failwith "wrong ref"
-                    snode.AttributeGroups.Add(name, ag)
+                    let name = Xml.parseXNameWithDefault snode.TargetNamespace node ref
+                    addDefinition snode.AttributeGroups name ag
                 | _ ->
                     node |> notImplementedIn "schema"
                 TypeSpec, snode, includes, imports
@@ -876,14 +872,10 @@ module Parser =
                 | Some _, Some _ ->
                     failwith $"Name and ref attributes must not be used together (%A{node.Name.LocalName})"
                 | Some name, None ->
-                    snode.ElementGroups.Add(XName.Get(name, snode.TargetNamespace.NamespaceName), eg)
+                    addDefinition snode.ElementGroups (snode.TargetNamespace + name) eg
                 | None, Some ref ->
-                    let name =
-                        match ref.Split(':') with
-                        | [| nm |] -> XName.Get(nm, snode.TargetNamespace.NamespaceName)
-                        | [| pr; nm |] -> XName.Get(nm, node.GetNamespaceOfPrefix(pr).NamespaceName)
-                        | _ -> failwith $"Invalid `ref` (%A{node.Name.LocalName})"
-                    snode.ElementGroups.Add(name, eg)
+                    let name = Xml.parseXNameWithDefault snode.TargetNamespace node ref
+                    addDefinition snode.ElementGroups name eg
                 | _ ->
                     node |> notImplementedIn "schema"
                 TypeSpec, snode, includes, imports
@@ -893,65 +885,42 @@ module Parser =
             ) (Begin, schemaNode, [], [])
         |> (fun (_,a,b,c) -> (a,b,c))
 
-    let fixUri (contextUri: Uri option) path =
-        match Uri.TryCreate(path, UriKind.Absolute), contextUri with
-        | (true, absUri), _ -> absUri
-        | _, Some(uri) -> match Uri.TryCreate(uri, path) with
-                          | true, absUri -> absUri
-                          | _ -> failwith $"Unable to detect uri `%s{path}` in the context of `%A{uri}`."
-        | _ -> failwith $"Could not resolve uri `%s{path}`."
+    // A reference base can differ from the address that supplied the XML, e.g. for a getWsdl attachment.
+    type DocumentLocation =
+        | FromUri of Uri
+        | FromXml of referenceBase: Uri * securityServer: Uri option
+
+        member this.Resolve(location: string) =
+            let relativeTo (baseUri: Uri) =
+                match Uri.TryCreate(baseUri, location) with
+                | true, uri -> uri
+                | _ -> invalidOp "Could not resolve the XML schema location."
+            let source, target =
+                match this with
+                | FromUri uri ->
+                    // An implicit file URI treats a relative fragment such as #0 as a file name.
+                    let baseUri = if uri.IsFile then Uri(uri.AbsoluteUri) else uri
+                    Some uri, relativeTo baseUri
+                | FromXml (referenceBase, _) when not referenceBase.IsAbsoluteUri ->
+                    invalidOp "Cannot resolve an XML schema without an absolute base URI."
+                | FromXml (referenceBase, securityServer) ->
+                    // Preserve absolute file paths in inline WSDL and attachments.
+                    match Uri.TryCreate(location, UriKind.Absolute) with
+                    | true, absolute -> securityServer, absolute
+                    | _ -> securityServer, relativeTo referenceBase
+            source |> Option.iter (fun uri -> Http.checkDowngrade uri target)
+            target
 
     type private SchemaSource =
         | External of Uri
-        | Inline of documentUri: Uri * index: int
-        member this.BaseUri =
-            match this with
-            | External uri | Inline(uri, _) -> uri
+        | Inline of index: int
 
-    /// Collect type definitions of imported schemas.
-    let rec private collectImportedSchemas schemaUri schemaLookup (documentSchemas: Set<string>) (imports: (XNamespace * string option) list) =
-        imports
-        |> List.filter
-            (fun (ns, _) -> XmlNamespace.predefined |> List.exists ((=) ns.NamespaceName) |> not)
-        |> List.iter
-            (fun (ns, uri) ->
-                match uri, documentSchemas.Contains(ns.NamespaceName) with
-                | None, true -> ()
-                | _ ->
-                    let path = (uri |> Option.defaultValue ns.NamespaceName) |> fixUri schemaUri
-                    let schemaNode =
-                        let doc = Http.getXDocument path
-                        doc.Element (XName.Get("schema", XmlNamespace.Xsd))
-                        |> findSchemaNode (External path) schemaLookup documentSchemas
-                    if schemaNode.TargetNamespace <> ns then
-                        failwith $"Imported type schema targetNamespace `%s{schemaNode.TargetNamespace.NamespaceName}` does not match with expected namespace value `%s{ns.NamespaceName}` on import element.")
-
-    /// Collect type definitions from included schemas.
-    and private collectIncludedSchemas targetNamespace schemaUri schemaLookup documentSchemas includes =
-        includes
-        |> List.iter
-            (fun uri ->
-                let path =
-                    uri |> fixUri schemaUri
-                let schemaNode =
-                    let doc = Http.getXDocument path
-                    doc.Element(XName.Get("schema", XmlNamespace.Xsd))
-                    |> findSchemaNode (External path) schemaLookup documentSchemas
-                if schemaNode.TargetNamespace <> targetNamespace then
-                    failwith "Included type schema should define same target namespace as the schema including it.")
-
-    /// Cache each schema before following its imports and includes, which may be cyclic.
-    and private findSchemaNode source (schemaLookup: Dictionary<string * SchemaSource, SchemaNode>) documentSchemas node =
-        let schemaNode = SchemaNode.FromNode(node)
-        let key = schemaNode.TargetNamespace.NamespaceName, source
-        match schemaLookup.TryGetValue(key) with
-        | false, _ ->
-            let schema, includes, imports = node |> parseSchemaNode schemaNode
-            schemaLookup.Add(key, schema)
-            imports |> collectImportedSchemas (Some source.BaseUri) schemaLookup documentSchemas
-            includes |> collectIncludedSchemas schema.TargetNamespace (Some source.BaseUri) schemaLookup documentSchemas
-            schema
-        | true, schema -> schema
+    let private loadSchema (http: Http.Client) (parent: DocumentLocation) location =
+        let uri = parent.Resolve(location)
+        let effectiveUri, document = http.LoadDocument "XML schema" uri
+        match document.Element(XName.Get("schema", XmlNamespace.Xsd)) with
+        | null -> invalidOp "Invalid XML schema (`schema` element not found)."
+        | node -> External effectiveUri, node
 
     let private getDocumentSchemas (typesNode: XElement) =
         typesNode.Elements(XName.Get("schema", XmlNamespace.Xsd))
@@ -962,14 +931,44 @@ module Parser =
         |> Seq.toList
 
     /// Parses all type schemas defined and referenced in current WSDL document.
-    let parseSchema path (definitions: XElement) =
+    let parseSchema http documentLocation (definitions: XElement) =
         match definitions.Element(XName.Get("types", XmlNamespace.Wsdl)) with
         | null -> Map.empty
         | typesNode ->
-            let schemaLookup = Dictionary<_,_>()
-            let uri = fixUri None path
+            let schemaLookup = Dictionary<string * SchemaSource, SchemaNode>()
             let documentSchemas = getDocumentSchemas typesNode
             let documentNamespaces = documentSchemas |> List.choose fst |> Set.ofList
+
+            let rec collectImports parent (imports: (XNamespace * string option) list) =
+                for ns, location in imports do
+                    if not (List.contains ns.NamespaceName XmlNamespace.predefined) then
+                        match location with
+                        | None when documentNamespaces.Contains(ns.NamespaceName) -> ()
+                        | _ ->
+                            let imported = loadSchema http parent (defaultArg location ns.NamespaceName) |> findSchema
+                            if imported.TargetNamespace <> ns then
+                                invalidOp "The imported XML schema's targetNamespace does not match the namespace on the import element."
+
+            and findSchema (source, node) =
+                let schemaNode = SchemaNode.FromNode(node)
+                let key = schemaNode.TargetNamespace.NamespaceName, source
+                match schemaLookup.TryGetValue(key) with
+                | true, schema -> schema
+                | false, _ ->
+                    let schema, includes, imports = parseSchemaNode schemaNode node
+                    // Cache before following imports and includes, which may be cyclic.
+                    schemaLookup.Add(key, schema)
+                    let parent =
+                        match source with
+                        | Inline _ -> documentLocation
+                        | External uri -> DocumentLocation.FromUri(uri)
+                    collectImports parent imports
+                    for location in includes do
+                        let included = loadSchema http parent location |> findSchema
+                        if included.TargetNamespace <> schema.TargetNamespace then
+                            invalidOp "The included XML schema must have the same targetNamespace as the including schema."
+                    schema
+
             documentSchemas
             |> List.iteri
                 (fun i (ns, node) ->
@@ -977,9 +976,9 @@ module Parser =
                     | None ->
                         let schemaNode = SchemaNode.FromNode(node)
                         let _, _, imports = parseSchemaNode schemaNode node
-                        imports |> collectImportedSchemas (Some uri) schemaLookup documentNamespaces
+                        collectImports documentLocation imports
                     | Some _ ->
-                        findSchemaNode (Inline(uri, i)) schemaLookup documentNamespaces node |> ignore)
+                        findSchema (Inline i, node) |> ignore)
             schemaLookup
             |> Seq.fold (fun (mergedSchemas: Dictionary<string,SchemaNode>) kvp ->
                 match mergedSchemas.TryGetValue (fst kvp.Key) with
@@ -994,22 +993,21 @@ type internal ProducerDescription =
       TypeSchemas: Map<string, SchemaNode>
       Services: Service list }
 
-    /// Load producer definition from given uri location.
-    static member Load(uri: Uri, languageCode, operationFilter) =
-        let document = Http.getXDocument uri
-        match document.Element(XName.Get("definitions", XmlNamespace.Wsdl)) with
-        | null -> failwith $"Uri `%A{uri}` refers to invalid WSDL document (`definitions` element not found)."
-        | definitions ->
-            { LanguageCode = languageCode
-              Services = definitions |> parseServices languageCode operationFilter
-              TypeSchemas = definitions |> Parser.parseSchema (uri.ToString()) }
-
-    /// Load producer definition from given XML document.
-    static member Load(document: XDocument, languageCode, operationFilter) =
+    static member private Parse(http, document: XDocument, location, languageCode, operationFilter) =
         match document.Element(XName.Get("definitions", XmlNamespace.Wsdl)) with
         | null -> failwith "Invalid WSDL document (`definitions` element not found)."
         | definitions ->
-            let uri = definitions.Attribute(XName.Get("targetNamespace")).Value
             { LanguageCode = languageCode
               Services = definitions |> parseServices languageCode operationFilter
-              TypeSchemas = definitions |> Parser.parseSchema uri }
+              TypeSchemas = definitions |> Parser.parseSchema http (location definitions) }
+
+    static member Load(http: Http.Client, uri: Uri, languageCode, operationFilter) =
+        let effectiveUri, document = http.LoadDocument "WSDL" uri
+        let location _ = Parser.DocumentLocation.FromUri(effectiveUri)
+        ProducerDescription.Parse(http, document, location, languageCode, operationFilter)
+
+    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, ?securityServerUri: Uri) =
+        let location definitions =
+            let referenceBase = Uri(Xml.reqAttr (XName.Get("targetNamespace")) definitions, UriKind.RelativeOrAbsolute)
+            Parser.DocumentLocation.FromXml(referenceBase, securityServerUri)
+        ProducerDescription.Parse(http, document, location, languageCode, operationFilter)

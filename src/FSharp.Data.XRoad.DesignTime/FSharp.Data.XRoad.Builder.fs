@@ -488,7 +488,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
         | Some(schemaType) ->
             Ok schemaType
         | None ->
-            Error [$"Invalid reference: global type `%A{name}` was not found in current context."]
+            Error [$"Invalid reference: global type `{Xml.diagnosticXName name}` was not found in current context."]
 
     /// Generates new RuntimeType instance depending on given type:
     /// xsd:base64Binary and xsd:hexBinary types represent ContentType.
@@ -645,7 +645,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
                 | SystemType(args) ->
                     return PrimitiveType(args)
                 | _ ->
-                    return! Error [$"Invalid type name `%A{resolvedName}`: type not found in cache."]
+                    return! Error [$"Invalid type name `{resolvedName}`: type not found in cache."]
         }
 
     /// Finds element specification from schema-level element lookup.
@@ -654,7 +654,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
         | Some(elementSpec) ->
             Ok elementSpec
         | None ->
-            Error [$"Invalid reference: global element %A{name} was not found in current context."]
+            Error [$"Invalid reference: global element `{Xml.diagnosticXName name}` was not found in current context."]
 
     /// Resolves real type definition from lookup by following the XML schema references if present.
     /// Returns value of type definitions which actually contains definition, not references other definition.
@@ -665,7 +665,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
             | Some spec ->
                 Ok spec
             | None ->
-                Error [$"Missing referenced schema type `%A{name}`."]
+                Error [$"Missing referenced schema type `{Xml.diagnosticXName name}`."]
         | ComplexType spec ->
             Ok (Choice1Of2 spec)
         | SimpleType spec ->
@@ -679,7 +679,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
                 | Some def ->
                     Ok (def.Name, Some def.Namespace, def.Type)
                 | None ->
-                    Error [$"Missing referenced attribute %A{ref}."]
+                    Error [$"Missing referenced attribute `{Xml.diagnosticXName ref}`."]
             | LocalAttribute (nm, ns, typ) ->
                 Ok (nm, ns, typ)
         findAttributeDefinition(spec)
@@ -694,7 +694,7 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
                 | Some def ->
                     Ok (def.Name, Some def.Namespace, def.Type)
                 | None ->
-                    Error [$"Missing referenced attribute %A{ref}."]
+                    Error [$"Missing referenced element `{Xml.diagnosticXName ref}`."]
             | LocalElement (nm, ns, typ) ->
                 Ok (nm, ns, typ)
         findElementDefinition(spec)
@@ -945,7 +945,9 @@ let private buildEnumerationType (spec: SimpleTypeRestrictionSpec, itemType) (tg
         let valueExpr =
             match itemType with
             | PrimitiveType(_, TypeHint.Int) ->
-                Expr.Value(Convert.ToInt32(value))
+                match Int32.TryParse(value) with
+                | true, number -> Expr.Value(number)
+                | _ -> invalidOp "The XML schema contains an invalid xs:int enumeration value."
             | PrimitiveType(_, (TypeHint.Integer | TypeHint.NonNegativeInteger | TypeHint.PositiveInteger)) ->
                 match <@ BigInteger.Parse("") @> with
                 | Patterns.Call(_, mi, _) ->
@@ -1284,6 +1286,9 @@ and private collectChoiceProperties (scope: MemberScope) spec : Result<PropertyD
     }
 
 and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator) (schemaType : SchemaTypeDefinition) =
+    let invalidBaseType name =
+        Error [$"Only complex types can be inherited. Check the base type `{Xml.diagnosticXName name}`."]
+
     // Extract type declaration from runtime type definition.
     let result =
         res {
@@ -1333,8 +1338,7 @@ and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator
                             | ProvidedType _ as baseTy ->
                                 tgen.Modify(ModifyType.setBaseType (baseTy |> cliType))
                                 return Some(spec.Content)
-                            | baseTy ->
-                                return! Error [$"Only complex types can be inherited! (%A{baseTy})"]
+                            | _ -> return! invalidBaseType spec.Base
                         | ComplexContent(Restriction(spec)) ->
                             // TODO: needs better implementation.
                             let! rty = context.GetRuntimeType(SchemaType(spec.Base))
@@ -1344,8 +1348,7 @@ and private buildSchemaType (context : TypeBuilderContext) (tgen : TypeGenerator
                                 return None
                             | PrimitiveType(_, TypeHint.AnyType) ->
                                 return None
-                            | baseTy ->
-                                return! Error [$"Only complex types can be inherited! (%A{baseTy})"]
+                            | _ -> return! invalidBaseType spec.Base
                         | Particle(spec) ->
                             return Some(spec)
                         | Empty ->
@@ -1529,7 +1532,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                                         addedTypes |> List.iter (fun tgen -> additionalMembers.Add(tgen.Type))
                                         return ()
                                     | _ ->
-                                        return! Error [$"%A{value}"]
+                                        return! Error ["Unsupported content in the request wrapper sequence."]
                                 })
                             |> Result.combine
                             |> Result.map (fun _ -> ())
@@ -1545,7 +1548,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                     let! espec = name |> context.GetGlobalElementDefinition
                     return! addDocLiteralWrappedParameters espec
                 | _ ->
-                    return! Error [$"Unsupported message style/encoding '%A{operation.InputParameters}'. Only document/literal is supported at the moment."]
+                    return! Error ["Unsupported input message style or encoding. Only document/literal is supported."]
             }
 
         // buildOperationOutput context operation protocol result |> ignore
@@ -1596,7 +1599,7 @@ let private buildServiceType (context: TypeBuilderContext) targetNamespace (oper
                             )
                     return (returnType, invokeCode)
                 | _ ->
-                    return! Error [$"Unsupported message style/encoding '%A{operation.InputParameters}'. Only document/literal is supported at the moment."]
+                    return! Error ["Unsupported output message style or encoding. Only document/literal is supported."]
             }
 
         let parameters = parameters |> Seq.toList
