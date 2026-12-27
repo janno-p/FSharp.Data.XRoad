@@ -570,10 +570,21 @@ type internal TypeBuilderContext (schema : ProducerDescription) as this =
         let definedTypes = Dictionary<XNamespace, ProvidedTypeDefinition>()
         let invalidTypes = Dictionary<XNamespace, ProvidedTypeDefinition>()
 
+        // Give named schemas priority over the synthetic group for an empty namespace.
+        let unnamedGroup = lazy (
+            let reserve = uniqueNameGenerator ""
+            let namespaces = seq {
+                for KeyValue(ns, _) in schema.TypeSchemas do yield ns
+                for service in schema.Services do yield service.Namespace.NamespaceName
+            }
+            for ns in Seq.distinct namespaces do
+                if ns <> "" then reserve (getProducerName ns) |> ignore
+            reserve "NoNamespace")
+
         let getOrCreateNamespace addTargetNs (cachedNamespaces : Dictionary<XNamespace, ProvidedTypeDefinition>) (nsname : XNamespace) =
             match cachedNamespaces.TryGetValue(nsname) with
             | false, _ ->
-                let producerName = getProducerName nsname.NamespaceName
+                let producerName = if nsname = XNamespace.None then unnamedGroup.Value else getProducerName nsname.NamespaceName
                 let typ = ProvidedTypeDefinition(producerName, Some typeof<obj>, isErased=false)
                 if addTargetNs then
                     let namespaceField = ProvidedField.Literal("__TargetNamespace__", typeof<string>, nsname.NamespaceName)

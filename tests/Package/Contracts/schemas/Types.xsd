@@ -1,0 +1,8 @@
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://test.x-road.eu/">
+    <xs:include schemaLocation="people/Person.xsd"/>
+    <xs:complexType name="Greeting">
+        <xs:sequence>
+            <xs:element name="Text" type="xs:string"/>
+        </xs:sequence>
+    </xs:complexType>
+</xs:schema>

@@ -10,28 +10,44 @@ open System.Xml
 open System.Xml.Linq
 
 // An origin identifies the server without exposing user info, paths or query strings.
-let private origin (uri: Uri) =
+let origin (uri: Uri) =
     uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
 
-let checkDowngrade (source: Uri) (target: Uri) =
+let isImplicitFileUri (uri: Uri) =
+    uri.IsFile && not (uri.OriginalString.TrimStart().StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+
+let diagnosticReference (location: string) =
+    // Extract the URI segment before decoding. A query or session value can contain a slash.
+    let path = location.Split([| '?'; '#' |], 2)[0]
+    let segment = path.Substring(path.LastIndexOfAny([| '/'; '\\' |]) + 1)
+    let name = Uri.UnescapeDataString(segment).Split([| '?'; '#'; ';' |], 2)[0]
+    if name <> "" && name |> Seq.forall (fun c -> Char.IsLetterOrDigit(c) || "._- ".Contains(string c)) then name
+    else "(redacted)"
+
+let diagnosticFileName (uri: Uri) =
+    diagnosticReference (if isImplicitFileUri uri then uri.AbsoluteUri else uri.OriginalString)
+
+let checkDowngrade context (source: Uri) (target: Uri) =
     if source.Scheme = "https" && target.Scheme = "http" then
-        invalidOp "Refused an HTTPS downgrade to HTTP."
+        invalidOp $"{context}: refused an HTTPS downgrade to {origin target}."
 
 let private redirectTarget (uri: Uri) (location: Uri) =
     if isNull location then invalidOp "The redirect has no valid Location."
     match Uri.TryCreate(uri, location) with
     | false, _ -> invalidOp "The redirect has no valid Location."
     | true, target ->
-        checkDowngrade uri target
-        if origin uri <> origin target || target.UserInfo <> "" then
-            invalidOp "Refused a redirect outside the original origin or containing credentials."
+        checkDowngrade "redirect" uri target
+        if target.UserInfo <> "" then
+            invalidOp $"Refused a redirect to {origin target} because the address contains credentials."
+        if origin uri <> origin target then
+            invalidOp $"Refused a redirect to {origin target} outside the original origin."
         target
 
 let private loadXml (stream: Stream) =
     // Keep internal declarations compatible with XDocument.Load, but never resolve external entities.
     let settings = XmlReaderSettings(XmlResolver = null, DtdProcessing = DtdProcessing.Parse, MaxCharactersFromEntities = 10_000_000L)
     use reader = XmlReader.Create(stream, settings)
-    XDocument.Load(reader)
+    XDocument.Load(reader, LoadOptions.SetLineInfo)
 
 let private loadEnvelope (headers: Headers.HttpContentHeaders) (buffer: MemoryStream) =
     let contentType =
@@ -219,18 +235,23 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
     let producers = Dictionary<string, XRoadMemberClass list>()
     let centralServices = Dictionary<string, string list>()
 
-    let download (operation: string) (uri: Uri) request =
+    let uncached _ load = load ()
+
+    let download (operation: string) (uri: Uri) request getOrLoad =
         if uri.Scheme <> "http" && uri.Scheme <> "https" then
             invalidOp $"{operation} requires an HTTP or HTTPS address."
         let context = $"{operation} at {origin uri}"
         if uri.UserInfo <> "" then invalidOp $"{context}: credentials in the address are not supported."
         use deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, CancellationToken.None)
         deadline.CancelAfter(timeout)
+        let visited = HashSet<Uri>()
         let rec follow remaining target =
-            match send client deadline.Token request target with
-            | Redirect _ when remaining = 0 -> invalidOp "Too many redirects."
-            | Redirect next -> follow (remaining - 1) next
-            | Document document -> target, document
+            getOrLoad target (fun () ->
+                if not (visited.Add(target)) then invalidOp "Detected a redirect cycle."
+                match send client deadline.Token request target with
+                | Redirect _ when remaining = 0 -> invalidOp "Too many redirects."
+                | Redirect next -> follow (remaining - 1) next
+                | Document document -> target, document)
         try follow 5 uri
         with
         | _ when lifetime.IsCancellationRequested -> raise (OperationCanceledException($"{context}: download cancelled."))
@@ -242,7 +263,7 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
         | :? InvalidOperationException as e -> invalidOp $"{context}: {e.Message}"
 
     let discover operation uri request parse =
-        let _, doc = download operation uri request
+        let _, doc = download operation uri request uncached
         if doc.Root.Name = XName.Get("Envelope", XmlNamespace.SoapEnv) then
             let soapBody = required doc.Root XmlNamespace.SoapEnv "Body"
             if not (isNull (soapBody.Element(XName.Get("Fault", XmlNamespace.SoapEnv)))) then
@@ -267,6 +288,25 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                     cache[key] <- result
                     result)
 
+    let loadDocument getOrLoad name (uri: Uri) =
+        if uri.IsFile then
+            let path = uri.LocalPath
+            if uri.IsUnc || uri.Host <> "" || path.StartsWith("//", StringComparison.Ordinal) || path.StartsWith(@"\\", StringComparison.Ordinal) then
+                let server = if uri.Host = "" then "" else $" on `{uri.Host}`"
+                invalidOp $"{name} cannot be read from a network share{server}. Specify a local file."
+            // Reuse the file across queries and fragments, retaining the original URI for diagnostics.
+            let file = Uri(path)
+            getOrLoad file (fun () ->
+                try
+                    use stream = File.OpenRead(path)
+                    uri, loadXml stream
+                with
+                | :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException ->
+                    invalidOp $"{name}: cannot read local file `{diagnosticFileName uri}`. Check its path and permissions."
+                | :? XmlException as e ->
+                    invalidOp $"{name}: invalid XML in `{diagnosticFileName uri}` at line {e.LineNumber}, column {e.LinePosition}.")
+        else download name uri Get getOrLoad
+
     member _.ListClients uri instance refresh =
         getList producers "listClients" uri instance refresh parseProducers
 
@@ -277,11 +317,19 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
         let service = XRoadServiceIdentifier(producerId, "listMethods")
         discover service.ServiceCode uri (SoapPost (buildListMethodsRequest clientId service)) parseMethods
 
-    member _.LoadDocument name (uri: Uri) =
-        if uri.IsFile then
-            use stream = File.OpenRead(uri.LocalPath)
-            uri, loadXml stream
-        else download name uri Get
+    member _.LoadDocument name uri = loadDocument uncached name uri
+
+    /// Share a document under every redirect URI for the duration of one generation.
+    member _.CreateDocumentLoader() =
+        let documents = Dictionary<Uri, Uri * XDocument>()
+        let getOrLoad uri load =
+            match documents.TryGetValue(uri) with
+            | true, result -> result
+            | _ ->
+                let result = load ()
+                documents[uri] <- result
+                result
+        loadDocument getOrLoad
 
     interface IDisposable with
         member _.Dispose() =
@@ -292,12 +340,21 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 lock producers producers.Clear
                 lock centralServices centralServices.Clear
 
-/// Check if given uri is valid network location or file path in local file system.
-let resolveUri uri =
-    match Uri.IsWellFormedUriString(uri, UriKind.Absolute) with
-    | true -> Uri(uri, UriKind.Absolute)
+/// A malformed URL can contain credentials. Never turn it into a file name.
+let tryAbsoluteUri context (location: string) =
+    match Uri.TryCreate(location, UriKind.Absolute) with
+    | true, uri -> Some uri
     | _ ->
-        let fullPath = FileInfo(uri).FullName
-        match File.Exists(fullPath) with
-        | true -> Uri(fullPath)
-        | _ -> failwith "Cannot resolve the service description. Specify an existing file or a valid URL."
+        let colon = if isNull location then -1 else location.IndexOf(':')
+        let hasScheme = colon > 0 && Uri.CheckSchemeName(location.Substring(0, colon).Trim())
+        if String.IsNullOrWhiteSpace(location) || hasScheme then
+            invalidOp $"{context}: invalid location. Specify a file path or a valid URL."
+        None
+
+/// Relative WSDL file names belong to the compiler's project, even in a shared host.
+let resolveUri (resolutionFolder: string) location =
+    match tryAbsoluteUri "WSDL" location with
+    | Some uri -> uri
+    | None when String.IsNullOrEmpty(resolutionFolder) ->
+        invalidOp "Resolving a relative WSDL file requires a compiler resolution folder."
+    | None -> Uri(Path.Combine(resolutionFolder, location), UriKind.Absolute)

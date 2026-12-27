@@ -1,5 +1,8 @@
 #Requires -Version 7.4
 # Run from the repository root after dotnet build -c Release.
+# On Linux, pass -IsolateNetwork to disconnect each build after restore.
+param([switch]$IsolateNetwork)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
@@ -28,9 +31,26 @@ try {
         Copy-Item "$fixture/$project/*" $destination -Recurse -Exclude bin,obj
     }
 
-    dotnet build "$work/Package.slnx" -c Release "-p:XRoadVersion=$version" `
-        "-p:RestoreConfigFile=$work/NuGet.Config" "-p:RestorePackagesPath=$work/packages" `
-        -p:RestoreNoHttpCache=true --disable-build-servers
+    dotnet restore "$work/Package.slnx" "-p:XRoadVersion=$version" --configfile "$work/NuGet.Config" `
+        --packages "$work/packages" --no-http-cache --disable-build-servers
+
+    # Force the compiler to run twice against the same restored project.
+    $build = @('build', "$work/Package.slnx", '-c', 'Release', "-p:XRoadVersion=$version",
+               '--no-restore', '--no-incremental', '--disable-build-servers')
+    foreach ($directory in $work, "$work/Contracts") {
+        Push-Location -LiteralPath $directory
+        try {
+            Write-Host "Building from $directory"
+            if ($IsolateNetwork) {
+                unshare --user --map-current-user --net dotnet @build
+            } else {
+                dotnet @build
+            }
+        }
+        finally {
+            Pop-Location
+        }
+    }
 
     $package = "$work/packages/fsharp.data.xroad/$version"
     if (Get-ChildItem "$package/typeproviders" -Recurse -Filter FSharp.Core.dll) {

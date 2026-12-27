@@ -80,6 +80,13 @@ let private addDefinition (definitions: IDictionary<XName, 'T>) name definition 
         invalidOp $"Duplicate XML schema definition `{name.LocalName}`."
     definitions.Add(name, definition)
 
+// XML Schema's anyURI type collapses XML whitespace, including character references.
+let private schemaUriAttribute name node =
+    node |> Xml.attr (XName.Get(name))
+    |> Option.map (fun value ->
+        value.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        |> String.concat " ")
+
 type SimpleTypeDefinition =
     | TypeSpec of SimpleTypeSpec
     | TypeRef of XName
@@ -354,7 +361,7 @@ and SchemaNode =
     static member FromNode(node) =
         { QualifiedAttributes = node |> Xml.isQualified (XName.Get("attributeFormDefault"))
           QualifiedElements = node |> Xml.isQualified (XName.Get("elementFormDefault"))
-          TargetNamespace = XNamespace.Get(node |> Xml.attrOrDefault (XName.Get("targetNamespace")) "")
+          TargetNamespace = XNamespace.Get(node |> schemaUriAttribute "targetNamespace" |> Option.defaultValue "")
           Attributes = Dictionary<_,_>()
           Elements = Dictionary<_,_>()
           Types = Dictionary<_,_>()
@@ -827,12 +834,10 @@ module Parser =
             | Xsd "annotation", _ ->
                 state, snode, includes, imports
             | Xsd "include", (Begin | Header) ->
-                let schloc = node |> Xml.reqAttr (XName.Get("schemaLocation"))
-                Header, snode, (schloc :: includes), imports
+                Header, snode, (node :: includes), imports
             | Xsd "import", (Begin | Header) ->
-                let ns = node |> Xml.attrOrDefault (XName.Get("namespace")) ""
-                let schloc = node |> Xml.attr (XName.Get("schemaLocation"))
-                Header, snode, includes, ((XNamespace.Get(ns), schloc) :: imports)
+                let ns = node |> schemaUriAttribute "namespace" |> Option.defaultValue ""
+                Header, snode, includes, ((ns, node) :: imports)
             | Xsd "redefine", (Begin | Header) ->
                 node |> notImplementedIn "schema"
             | Xsd "complexType", _ ->
@@ -888,104 +893,145 @@ module Parser =
     // A reference base can differ from the address that supplied the XML, e.g. for a getWsdl attachment.
     type DocumentLocation =
         | FromUri of Uri
-        | FromXml of referenceBase: Uri * securityServer: Uri option
+        | InlineWsdl of resolutionFolder: string
+        | Attachment of securityServer: Uri * referenceBase: Uri option
 
-        member this.Resolve(location: string) =
-            let relativeTo (baseUri: Uri) =
-                match Uri.TryCreate(baseUri, location) with
+        member this.Description =
+            match this with
+            | FromUri uri when uri.IsFile -> Http.diagnosticFileName uri
+            | FromUri uri -> Http.origin uri
+            | InlineWsdl _ -> "inline WSDL"
+            | Attachment (server, _) -> $"getWsdl attachment from {Http.origin server}"
+
+        member this.DescribeReference(reference: XElement) =
+            let line = reference :> System.Xml.IXmlLineInfo
+            let source = $"{this.Description}: xs:{reference.Name.LocalName}"
+            if line.HasLineInfo() then $"{source} at line {line.LineNumber}, column {line.LinePosition}" else source
+
+        member this.Resolve(location: string, context: string) =
+            let schemaUri = function
                 | true, uri -> uri
-                | _ -> invalidOp "Could not resolve the XML schema location."
+                | _ -> invalidOp $"{context}: invalid XML schemaLocation. Specify a valid file path or URL."
+            let relativeTo (baseUri: Uri) =
+                // An implicit file URI treats a relative fragment such as #0 as a file name.
+                let baseUri = if baseUri.IsFile then Uri(baseUri.AbsoluteUri) else baseUri
+                Uri.TryCreate(baseUri, location) |> schemaUri
             let source, target =
                 match this with
-                | FromUri uri ->
-                    // An implicit file URI treats a relative fragment such as #0 as a file name.
-                    let baseUri = if uri.IsFile then Uri(uri.AbsoluteUri) else uri
-                    Some uri, relativeTo baseUri
-                | FromXml (referenceBase, _) when not referenceBase.IsAbsoluteUri ->
-                    invalidOp "Cannot resolve an XML schema without an absolute base URI."
-                | FromXml (referenceBase, securityServer) ->
-                    // Preserve absolute file paths in inline WSDL and attachments.
-                    match Uri.TryCreate(location, UriKind.Absolute) with
-                    | true, absolute -> securityServer, absolute
-                    | _ -> securityServer, relativeTo referenceBase
-            source |> Option.iter (fun uri -> Http.checkDowngrade uri target)
-            target
+                | FromUri uri -> Some uri, relativeTo uri
+                | InlineWsdl folder ->
+                    match Http.tryAbsoluteUri $"{context}: XML schema" location with
+                    | Some absolute -> None, absolute
+                    | None when String.IsNullOrEmpty(folder) ->
+                        invalidOp $"{context}: resolving `{Http.diagnosticReference location}` requires a compiler resolution folder."
+                    | None ->
+                        let directory = folder.TrimEnd(IO.Path.DirectorySeparatorChar, IO.Path.AltDirectorySeparatorChar)
+                        None, relativeTo (Uri(directory + string IO.Path.DirectorySeparatorChar))
+                | Attachment (securityServer, Some referenceBase) -> Some securityServer, relativeTo referenceBase
+                | Attachment (server, None) when location.StartsWith("//", StringComparison.Ordinal) ->
+                    // A network-path reference needs a scheme, even if Uri accepts it as a UNC path.
+                    let host =
+                        match Uri.TryCreate(server, location) with
+                        | true, uri -> uri.Authority
+                        | _ -> "(redacted)"
+                    invalidOp $"{context}: set SchemaBaseUri to resolve the XML schemaLocation on `{host}`."
+                | Attachment (securityServer, None) ->
+                    match Http.tryAbsoluteUri $"{context}: XML schema" location with
+                    | Some absolute -> Some securityServer, absolute
+                    | None ->
+                        invalidOp $"{context}: set SchemaBaseUri to resolve relative XML schemaLocation `{Http.diagnosticReference location}`."
+            source |> Option.iter (fun uri -> Http.checkDowngrade context uri target)
+            if target.UserInfo <> "" then
+                invalidOp $"{context}: credentials in the XML schema address at {Http.origin target} are not supported."
+            if not target.IsFile && Option.forall (fun (uri: Uri) -> uri.IsFile) source then
+                invalidOp $"{context}: remote XML schema at {Http.origin target} is blocked. Specify a local schemaLocation."
+            // An absolute path in schemaLocation is also a URI reference. Give it an
+            // explicit file scheme so Uri separates the query and fragment from the path.
+            if Http.isImplicitFileUri target && not target.IsUnc then
+                Uri.TryCreate("file:///" + target.OriginalString.TrimStart('/'), UriKind.Absolute) |> schemaUri
+            else target
 
-    type private SchemaSource =
-        | External of Uri
-        | Inline of index: int
+        member this.CheckSchemaOrigin(target: Uri, context: string) =
+            match this with
+            | Attachment (server, _) when not target.IsFile && Http.origin target <> Http.origin server ->
+                invalidOp $"{context}: XML schema at {Http.origin target} is outside the getWsdl security server's origin."
+            | _ -> ()
 
-    let private loadSchema (http: Http.Client) (parent: DocumentLocation) location =
-        let uri = parent.Resolve(location)
-        let effectiveUri, document = http.LoadDocument "XML schema" uri
-        match document.Element(XName.Get("schema", XmlNamespace.Xsd)) with
-        | null -> invalidOp "Invalid XML schema (`schema` element not found)."
-        | node -> External effectiveUri, node
+    let private describeNamespace (ns: string) =
+        match Uri.TryCreate(ns, UriKind.Absolute) with
+        | _ when ns = "" -> "(no namespace)"
+        | true, uri when uri.Scheme = "http" || uri.Scheme = "https" -> Http.origin uri
+        | _ when ns |> Seq.forall (fun c -> Char.IsLetterOrDigit(c) || "._:-".Contains(string c)) -> ns
+        | _ -> "(redacted)"
 
-    let private getDocumentSchemas (typesNode: XElement) =
-        typesNode.Elements(XName.Get("schema", XmlNamespace.Xsd))
-        |> Seq.map (fun schemaNode ->
-            match schemaNode.Attribute(XName.Get("targetNamespace")) with
-            | null -> (None, schemaNode)
-            | attr -> (Some(attr.Value), schemaNode))
-        |> Seq.toList
+    // An included schema without a targetNamespace adopts the including namespace.
+    // Copy it so its unprefixed type references can resolve differently in another include.
+    let private adoptNamespace (ns: string) (node: XElement) =
+        // XElement's copy constructor drops the source locations used in diagnostics.
+        use reader = node.CreateReader()
+        let schema = XElement.Load(reader, LoadOptions.SetLineInfo)
+        schema.SetAttributeValue(XName.Get("targetNamespace"), ns)
+        for element in schema.DescendantsAndSelf() do
+            if element.GetDefaultNamespace() = XNamespace.None then
+                element.SetAttributeValue(XName.Get("xmlns"), ns)
+        schema
+
+    type private SchemaReference =
+        | Import of namespaceName: string
+        | Include of includingNamespace: string
 
     /// Parses all type schemas defined and referenced in current WSDL document.
-    let parseSchema http documentLocation (definitions: XElement) =
+    let parseSchema (loadDocument: string -> Uri -> Uri * XDocument) (documentLocation: DocumentLocation) (definitions: XElement) =
         match definitions.Element(XName.Get("types", XmlNamespace.Wsdl)) with
         | null -> Map.empty
         | typesNode ->
-            let schemaLookup = Dictionary<string * SchemaSource, SchemaNode>()
-            let documentSchemas = getDocumentSchemas typesNode
-            let documentNamespaces = documentSchemas |> List.choose fst |> Set.ofList
+            let visited = HashSet<Uri * string>()
+            let mergedSchemas = Dictionary<string, SchemaNode>()
+            let requiredNamespaces = ResizeArray<string * string>()
 
-            let rec collectImports parent (imports: (XNamespace * string option) list) =
-                for ns, location in imports do
-                    if not (List.contains ns.NamespaceName XmlNamespace.predefined) then
-                        match location with
-                        | None when documentNamespaces.Contains(ns.NamespaceName) -> ()
-                        | _ ->
-                            let imported = loadSchema http parent (defaultArg location ns.NamespaceName) |> findSchema
-                            if imported.TargetNamespace <> ns then
-                                invalidOp "The imported XML schema's targetNamespace does not match the namespace on the import element."
+            let rec collect parent node =
+                let schema, includes, imports = parseSchemaNode (SchemaNode.FromNode(node)) node
+                let ns = schema.TargetNamespace.NamespaceName
+                match mergedSchemas.TryGetValue(ns) with
+                | true, existing -> existing.Merge(schema)
+                | _ -> mergedSchemas.Add(ns, schema)
+                for importedNamespace, reference in imports do
+                    if not (List.contains importedNamespace XmlNamespace.predefined) then
+                        follow parent reference (Import importedNamespace)
+                for reference in includes do
+                    follow parent reference (Include ns)
 
-            and findSchema (source, node) =
-                let schemaNode = SchemaNode.FromNode(node)
-                let key = schemaNode.TargetNamespace.NamespaceName, source
-                match schemaLookup.TryGetValue(key) with
-                | true, schema -> schema
-                | false, _ ->
-                    let schema, includes, imports = parseSchemaNode schemaNode node
-                    // Cache before following imports and includes, which may be cyclic.
-                    schemaLookup.Add(key, schema)
-                    let parent =
-                        match source with
-                        | Inline _ -> documentLocation
-                        | External uri -> DocumentLocation.FromUri(uri)
-                    collectImports parent imports
-                    for location in includes do
-                        let included = loadSchema http parent location |> findSchema
-                        if included.TargetNamespace <> schema.TargetNamespace then
-                            invalidOp "The included XML schema must have the same targetNamespace as the including schema."
-                    schema
+            and follow (parent: DocumentLocation) (reference: XElement) kind =
+                let context = parent.DescribeReference(reference)
+                match kind, reference |> schemaUriAttribute "schemaLocation" with
+                | Import ns, None -> requiredNamespaces.Add(context, ns)
+                | Include _, None -> invalidOp $"{context}: specify schemaLocation for the included XML schema."
+                | _, Some location ->
+                    let uri = parent.Resolve(location, context)
+                    documentLocation.CheckSchemaOrigin(uri, context)
+                    let effectiveUri, document = loadDocument $"XML schema referenced by {context}" uri
+                    let source = FromUri effectiveUri
+                    match document.Element(XName.Get("schema", XmlNamespace.Xsd)) with
+                    | null -> invalidOp $"{context}: invalid XML schema at {source.Description}. Missing `schema` element."
+                    | node ->
+                        let declared = node |> schemaUriAttribute "targetNamespace"
+                        let expectedNamespace, inherits =
+                            match kind with
+                            | Import ns -> ns, false
+                            | Include ns -> ns, declared.IsNone && ns <> ""
+                        if not inherits && defaultArg declared "" <> expectedNamespace then
+                            invalidOp $"{context}: the XML schema at {source.Description} has a different targetNamespace."
+                        // Validate every reference, but visit each document once per effective namespace.
+                        if visited.Add((effectiveUri, expectedNamespace)) then
+                            collect source (if inherits then adoptNamespace expectedNamespace node else node)
 
-            documentSchemas
-            |> List.iteri
-                (fun i (ns, node) ->
-                    match ns with
-                    | None ->
-                        let schemaNode = SchemaNode.FromNode(node)
-                        let _, _, imports = parseSchemaNode schemaNode node
-                        collectImports documentLocation imports
-                    | Some _ ->
-                        findSchema (Inline i, node) |> ignore)
-            schemaLookup
-            |> Seq.fold (fun (mergedSchemas: Dictionary<string,SchemaNode>) kvp ->
-                match mergedSchemas.TryGetValue (fst kvp.Key) with
-                | true, existingSchema -> existingSchema.Merge(kvp.Value)
-                | _ -> mergedSchemas.Add(fst kvp.Key, kvp.Value)
-                mergedSchemas) (Dictionary<_,_>())
-            |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq
+            typesNode.Elements(XName.Get("schema", XmlNamespace.Xsd)) |> Seq.iter (collect documentLocation)
+
+            // A schema supplied by a later import can satisfy an earlier namespace-only import.
+            for context, ns in requiredNamespaces do
+                if not (mergedSchemas.ContainsKey(ns)) then
+                    invalidOp $"{context}: unresolved XML schema import for `{describeNamespace ns}`. Supply a schema for this namespace or specify schemaLocation."
+            mergedSchemas |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq
 
 /// Combines operations and types documented in producer definitions.
 type internal ProducerDescription =
@@ -993,21 +1039,24 @@ type internal ProducerDescription =
       TypeSchemas: Map<string, SchemaNode>
       Services: Service list }
 
-    static member private Parse(http, document: XDocument, location, languageCode, operationFilter) =
+    static member private Parse(loadDocument, document: XDocument, location, languageCode, operationFilter) =
         match document.Element(XName.Get("definitions", XmlNamespace.Wsdl)) with
         | null -> failwith "Invalid WSDL document (`definitions` element not found)."
         | definitions ->
             { LanguageCode = languageCode
               Services = definitions |> parseServices languageCode operationFilter
-              TypeSchemas = definitions |> Parser.parseSchema http (location definitions) }
+              TypeSchemas = definitions |> Parser.parseSchema loadDocument location }
 
     static member Load(http: Http.Client, uri: Uri, languageCode, operationFilter) =
-        let effectiveUri, document = http.LoadDocument "WSDL" uri
-        let location _ = Parser.DocumentLocation.FromUri(effectiveUri)
-        ProducerDescription.Parse(http, document, location, languageCode, operationFilter)
+        let loadDocument = http.CreateDocumentLoader()
+        let effectiveUri, document = loadDocument "WSDL" uri
+        let location = Parser.DocumentLocation.FromUri(effectiveUri)
+        ProducerDescription.Parse(loadDocument, document, location, languageCode, operationFilter)
 
-    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, ?securityServerUri: Uri) =
-        let location definitions =
-            let referenceBase = Uri(Xml.reqAttr (XName.Get("targetNamespace")) definitions, UriKind.RelativeOrAbsolute)
-            Parser.DocumentLocation.FromXml(referenceBase, securityServerUri)
-        ProducerDescription.Parse(http, document, location, languageCode, operationFilter)
+    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, resolutionFolder: string) =
+        let location = Parser.DocumentLocation.InlineWsdl resolutionFolder
+        ProducerDescription.Parse(http.CreateDocumentLoader(), document, location, languageCode, operationFilter)
+
+    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, securityServerUri: Uri, ?schemaBaseUri: Uri) =
+        let location = Parser.DocumentLocation.Attachment(securityServerUri, schemaBaseUri)
+        ProducerDescription.Parse(http.CreateDocumentLoader(), document, location, languageCode, operationFilter)

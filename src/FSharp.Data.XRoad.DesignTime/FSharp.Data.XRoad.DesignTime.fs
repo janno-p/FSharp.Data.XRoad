@@ -19,9 +19,9 @@ module internal Helpers =
         | [| arg1; arg2; arg3 |] -> (unbox<'a> arg1, unbox<'b> arg2, unbox<'c> arg3)
         | _ -> failwith "never"
 
-    let (|ArrayOf5|) (args: obj array) =
+    let (|ArrayOf6|) (args: obj array) =
         match args with
-        | [| arg1; arg2; arg3; arg4; arg5 |] -> (unbox<'a> arg1, unbox<'b> arg2, unbox<'c> arg3, unbox<'d> arg4, unbox<'e> arg5)
+        | [| a; b; c; d; e; f |] -> unbox a, unbox b, unbox c, unbox d, unbox e, unbox f
         | _ -> failwith "never"
 
     let parseOperationFilters : string -> string list = function
@@ -224,6 +224,11 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
 
     do this.AddNamespace(ns, createTypes())
 
+type private ServiceDescriptionSource =
+    | MetaService of server: string * client: string * service: string * schemaBaseUri: string
+    | WsdlLocation of string
+    | InlineWsdlHash of string
+
 [<TypeProvider>]
 type XRoadServiceProvider (config: TypeProviderConfig) as this =
     inherit TypeProviderForNamespaces (config, assemblyReplacementMap=[("FSharp.Data.XRoad.DesignTime", "FSharp.Data.XRoad")])
@@ -234,7 +239,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
     // check we contain a copy of runtime files, and are not referencing the runtime DLL
     do assert (typeof<XRoadMemberIdentifier>.Assembly.GetName().Name = asm.GetName().Name)
 
-    let typeCache = ConcurrentDictionary<string, ProvidedTypeDefinition>()
+    let typeCache = ConcurrentDictionary<string * ServiceDescriptionSource * string * string, ProvidedTypeDefinition>()
     let http = createHttpClient this
 
     let generateServiceType typeName (schema: ProducerDescription) =
@@ -244,25 +249,28 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         asm.AddTypes([serviceTy])
         serviceTy
 
-    let reloadOrGenerateServiceType key typeName getSchema =
-        typeCache.GetOrAdd(key, (getSchema >> generateServiceType typeName))
+    let reloadOrGenerateServiceType typeName source languageCode filter getSchema =
+        let key = typeName, source, languageCode, filter
+        typeCache.GetOrAdd(key, fun _ -> getSchema (parseOperationFilters filter) |> generateServiceType typeName)
 
-    let generateInstanceUsingMetaService typeName (ArrayOf5 (securityServerUri: string, clientId: string, serviceId: string, languageCode: string, filter: string)) =
-        let key = sprintf "%s:%s:%s:%s:%s:%s" typeName securityServerUri clientId serviceId languageCode filter
-        reloadOrGenerateServiceType key typeName (fun _ ->
-            let filter = filter |> parseOperationFilters
+    let generateInstanceUsingMetaService typeName (ArrayOf6 (securityServerUri: string, clientId: string, serviceId: string, languageCode: string, filter: string, schemaBaseUri: string)) =
+        let source = MetaService(securityServerUri, clientId, serviceId, schemaBaseUri)
+        reloadOrGenerateServiceType typeName source languageCode filter (fun filter ->
+            let referenceBase =
+                match Uri.TryCreate(schemaBaseUri, UriKind.Absolute) with
+                | _ when String.IsNullOrWhiteSpace(schemaBaseUri) -> None
+                | true, uri when (uri.IsFile || uri.Scheme = "http" || uri.Scheme = "https") && uri.UserInfo = "" -> Some uri
+                | _ -> invalidOp "SchemaBaseUri must be an absolute file, HTTP or HTTPS URI without credentials."
             let clientId = XRoadMemberIdentifier.Parse(clientId)
             let serviceId = XRoadServiceIdentifier.Parse(serviceId)
             use stream = openWsdlStream securityServerUri clientId serviceId
-            let document = XDocument.Load(stream)
-            ProducerDescription.Load(http, document, languageCode, filter, securityServerUri = Uri(securityServerUri))
+            let document = XDocument.Load(stream, LoadOptions.SetLineInfo)
+            ProducerDescription.Load(http, document, languageCode, filter, securityServerUri = Uri(securityServerUri), ?schemaBaseUri = referenceBase)
         )
 
     let generateInstanceUsingServiceDescription typeName (ArrayOf3 (uri: string, languageCode: string, filter: string)) =
-        let key = sprintf "%s:%s:%s:%s" typeName uri languageCode filter
-        reloadOrGenerateServiceType key typeName (fun _ ->
-            let filter = filter |> parseOperationFilters
-            ProducerDescription.Load(http, Http.resolveUri uri, languageCode, filter)
+        reloadOrGenerateServiceType typeName (WsdlLocation uri) languageCode filter (fun filter ->
+            ProducerDescription.Load(http, Http.resolveUri config.ResolutionFolder uri, languageCode, filter)
         )
 
     let computeHash =
@@ -273,10 +281,9 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         )
 
     let generateInstanceFromString typeName (ArrayOf3 (input: string, languageCode: string, filter: string)) =
-        let key = sprintf "%s:%s:%s:%s" typeName (computeHash input) languageCode filter
-        reloadOrGenerateServiceType key typeName (fun _ ->
-            let filter = filter |> parseOperationFilters
-            ProducerDescription.Load(http, XDocument.Parse(input), languageCode, filter)
+        reloadOrGenerateServiceType typeName (InlineWsdlHash(computeHash input)) languageCode filter (fun filter ->
+            let document = XDocument.Parse(input, LoadOptions.SetLineInfo)
+            ProducerDescription.Load(http, document, languageCode, filter, config.ResolutionFolder)
         )
 
     let metaServiceStaticParameters = [
@@ -285,6 +292,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("ServiceIdentifier", typeof<string>), "Service identifier (in format of `SERVICE:EE/BUSINESS/123456789/highsecurity/getSecureData/v1`)."
         ProvidedStaticParameter("LanguageCode", typeof<string>, "et"), "Specify language code that is extracted as documentation tooltips. Default value is estonian (et)."
         ProvidedStaticParameter("Filter", typeof<string>, ""), "Comma separated list of operations which should be included in definitions. By default, all operations are included."
+        ProvidedStaticParameter("SchemaBaseUri", typeof<string>, ""), "Absolute base URI for relative schema locations in the getWsdl attachment. End a directory URI with '/'. This grants no network access."
     ]
 
     let serviceDescriptionStaticParameters = [

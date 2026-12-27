@@ -66,7 +66,7 @@ let ``An included XML schema with a numeric URI fragment is distinct from an inl
                 </wsdl:types>
             </wsdl:definitions>""")
         use http = new Http.Client()
-        let schemas = Parser.parseSchema http (Parser.DocumentLocation.FromUri(Uri(path))) definitions
+        let schemas = Parser.parseSchema (http.CreateDocumentLoader()) (Parser.DocumentLocation.FromUri(Uri(path))) definitions
         let types = schemas["urn:test"].Types
         Assert.Contains(XName.Get("Inline", "urn:test"), types.Keys)
         Assert.Contains(XName.Get("Included", "urn:test"), types.Keys)

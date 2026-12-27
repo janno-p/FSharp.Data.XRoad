@@ -1,12 +1,7 @@
 <definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
     <types>
-        <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://test.x-road.eu/">
-            <xs:complexType name="Person">
-                <xs:sequence>
-                    <xs:element name="Name" type="xs:string"/>
-                    <xs:element name="BirthDate" type="xs:date" minOccurs="0"/>
-                </xs:sequence>
-            </xs:complexType>
+        <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:import namespace="http://test.x-road.eu/" schemaLocation="schemas/Types.xsd"/>
         </xs:schema>
     </types>
 </definitions>

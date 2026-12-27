@@ -36,14 +36,16 @@ let private apply (provider: ITypeProvider) name arguments =
 let private instance provider (uri: Uri) =
     apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
 
-let private generateUsingMetaService provider (uri: Uri) =
+let private generateUsingMetaService provider (schemaBaseUri: string) (uri: Uri) =
     apply provider "GenerateTypesUsingMetaService"
-        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; "" |]
+        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; ""; schemaBaseUri |]
+
+let private generateFromLocation provider (source: string) =
+    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; "" |]
 
 let private descriptionError (uri: Uri) =
     use provider = new XRoadServiceProvider(config())
-    Assert.ThrowsAny<Exception>(fun () ->
-        apply provider "GenerateTypesUsingServiceDescription" [| uri.AbsoluteUri; "en"; "" |] |> ignore)
+    Assert.ThrowsAny<Exception>(fun () -> generateFromLocation provider uri.AbsoluteUri |> ignore)
 
 let private nested name (parent: Type) =
     let child = parent.GetNestedType(name, BindingFlags.Public ||| BindingFlags.DeclaredOnly)
@@ -169,11 +171,81 @@ let private description = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl
 let private personSchema = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
     <xs:complexType name="Person"/></xs:schema>"""
 
+let private schemaIncluding location =
+    $"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+        <xs:include schemaLocation="{location}"/></xs:schema>"""
+
 let private assertPerson root =
     root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Person" |> ignore
 
-let private generatePerson provider (source: string) =
-    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; "" |] |> assertPerson
+let private generatePerson provider source =
+    generateFromLocation provider source |> assertPerson
+
+let private generateInline provider (input: string) =
+    apply provider "GenerateTypesFromString" [| input; "en"; "" |]
+
+let private generateInlinePerson provider input =
+    generateInline provider input |> assertPerson
+
+let private inlineDefinedTypes provider input =
+    generateInline provider input |> nested "DefinedTypes"
+
+let private withLocalFiles (files: (string * string) list) test =
+    let folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"xroad {Guid.NewGuid()}"))
+    try
+        for name, text in files do
+            let path = Path.Combine(folder.FullName, name)
+            Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
+            File.WriteAllText(path, text)
+        let settings = config()
+        settings.ResolutionFolder <- folder.FullName
+        use provider = new XRoadServiceProvider(settings)
+        test provider
+    finally
+        folder.Delete(true)
+
+let private withPersonSchema test =
+    let path = Path.GetTempFileName()
+    try
+        File.WriteAllText(path, personSchema)
+        use provider = new XRoadServiceProvider(config())
+        test provider path
+    finally
+        File.Delete(path)
+
+[<Fact>]
+let ``A relative WSDL starts in the compiler resolution folder and each schema uses its containing file`` () =
+    withLocalFiles [
+        "services/person.wsdl", description.Replace("types.xsd", "../schemas/types.xsd")
+        "schemas/types.xsd", schemaIncluding "details/person.xsd"
+        "schemas/details/person.xsd", personSchema
+    ] (fun provider -> generatePerson provider "services/person.wsdl")
+
+let private withHttpTargetNamespace test =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    test (description.Replace("http://test.x-road.eu/", forbidden.Uri.AbsoluteUri))
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``Inline WSDL resolves a relative schema in the compiler resolution folder even with an HTTP targetNamespace`` () =
+    withHttpTargetNamespace (fun input ->
+        withLocalFiles ["types.xsd", personSchema] (fun provider -> generateInlinePerson provider input))
+
+[<Fact>]
+let ``Local and inline WSDL block remote XML schemas before sending a request`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    let remote = forbidden.Uri.AbsoluteUri + "?token=private-token"
+    let wsdl = description.Replace("types.xsd", remote)
+    withLocalFiles ["person.wsdl", wsdl; "nested.wsdl", description; "types.xsd", schemaIncluding remote] (fun provider ->
+        let blocked (source: string) (generate: ITypeProvider -> string -> unit) input =
+            let error = Assert.Throws<InvalidOperationException>(fun () -> generate provider input)
+            Assert.Contains(source, error.Message)
+            Assert.Contains(forbidden.Uri.Authority, error.Message)
+            Assert.DoesNotContain("private-token", error.ToString())
+        blocked "inline WSDL" generateInlinePerson wsdl
+        blocked "person.wsdl" generatePerson "person.wsdl"
+        blocked "types.xsd" generatePerson "nested.wsdl")
+    Assert.Empty(forbidden.Requests)
 
 [<Fact>]
 let ``Local WSDL and schema files can be reopened exclusively after generation`` () =
@@ -192,21 +264,128 @@ let ``Local WSDL and schema files can be reopened exclusively after generation``
     finally
         folder.Delete(true)
 
-[<Fact>]
-let ``An absolute file path in inline WSDL stays local even with an HTTP namespace`` () =
+[<Theory>]
+[<InlineData("")>]
+[<InlineData("?token=abc/private-token")>]
+[<InlineData("#section")>]
+let ``An absolute file path in inline WSDL stays local even with an HTTP namespace`` (suffix: string) =
     use server = new Server(fun _ stream -> xml stream personSchema)
-    let path = Path.GetTempFileName()
-    try
-        File.WriteAllText(path, personSchema)
+    withPersonSchema (fun provider path ->
         let document = XDocument.Parse(description)
         document.Root.SetAttributeValue(XName.Get("targetNamespace"), server.Uri.AbsoluteUri)
         let import = document.Descendants(XName.Get("import", XmlNamespace.Xsd)) |> Seq.exactlyOne
-        import.SetAttributeValue(XName.Get("schemaLocation"), path)
-        use provider = new XRoadServiceProvider(config())
-        apply provider "GenerateTypesFromString" [| document.ToString(); "en"; "" |] |> assertPerson
-        Assert.Empty(server.Requests)
-    finally
-        File.Delete(path)
+        import.SetAttributeValue(XName.Get("schemaLocation"), path + suffix)
+        generateInlinePerson provider (document.ToString()))
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``An import without schemaLocation can use a schema supplied later by another dependency`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:schema targetNamespace="urn:consumer">
+                <xs:import namespace="http://types.x-road.eu/"/>
+            </xs:schema>
+            <xs:schema>
+                <xs:import namespace="urn:other" schemaLocation="other.xsd"/>
+            </xs:schema>
+        </types></definitions>"""
+    let other = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:other">
+        <xs:import namespace="http://types.x-road.eu/" schemaLocation="types.xsd"/></xs:schema>"""
+    withLocalFiles ["other.xsd", other; "types.xsd", personSchema] (fun provider ->
+        generateInlinePerson provider input)
+
+[<Fact>]
+let ``Imports match available schemas after collapsing XML whitespace in namespace attributes`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:schema targetNamespace="urn:consumer">
+                <xs:import namespace=" &#x9;http://types.x-road.eu/ "/>
+            </xs:schema>
+            <xs:schema targetNamespace="urn:other">
+                <xs:import namespace="http://types.x-road.eu/" schemaLocation=" types&#x9;  file.xsd "/>
+            </xs:schema>
+        </types></definitions>"""
+    let schema = personSchema.Replace("http://types.x-road.eu/", " http://types.x-road.eu/&#xA;")
+    withLocalFiles ["types file.xsd", schema] (fun provider -> generateInlinePerson provider input)
+
+[<Fact>]
+let ``An inline schema without a targetNamespace follows includes to nested imports`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:include schemaLocation="schemas/index.xsd"/>
+        </xs:schema></types></definitions>"""
+    let index = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:import namespace="http://types.x-road.eu/" schemaLocation="types.xsd"/></xs:schema>"""
+    withLocalFiles ["schemas/index.xsd", index; "schemas/types.xsd", personSchema] (fun provider ->
+        generateInlinePerson provider input)
+
+[<Fact>]
+let ``An import without a namespace can use definitions from an inline schema without a targetNamespace`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:schema targetNamespace="urn:consumer"><xs:import/></xs:schema>
+            <xs:schema><xs:complexType name="Person"/></xs:schema>
+        </types></definitions>"""
+    use provider = new XRoadServiceProvider(config())
+    let types = inlineDefinedTypes provider input |> nested "NoNamespace"
+    Assert.Equal("", types |> literal "__TargetNamespace__")
+    types |> nested "Person" |> ignore
+
+[<Fact>]
+let ``An unnamed schema reserves the namespace groups of schemas and WSDL services`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://namespace2.no/">
+        <types xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:schema><xs:complexType name="Person"/></xs:schema>
+            <xs:schema targetNamespace="http://namespace.no/"><xs:complexType name="Company"/></xs:schema>
+        </types>
+        <service name="Registry"/>
+    </definitions>"""
+    use provider = new XRoadServiceProvider(config())
+    let types = inlineDefinedTypes provider input
+    types |> nested "NoNamespace" |> nested "Company" |> ignore
+    types |> nested "NoNamespace3" |> nested "Person" |> ignore
+
+[<Fact>]
+let ``A shared include without a targetNamespace adopts each including namespace`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:schema targetNamespace="http://types.x-road.eu/"><xs:include schemaLocation="common.xsd"/></xs:schema>
+            <xs:schema targetNamespace="http://test.x-road.eu/"><xs:include schemaLocation="common.xsd"/></xs:schema>
+        </types></definitions>"""
+    let common = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:complexType name="Name"/>
+        <xs:complexType name="Person"><xs:sequence>
+            <xs:element name="FullName" type="Name"/>
+            <xs:element xmlns="" name="Alias" type="Name"/>
+        </xs:sequence></xs:complexType>
+    </xs:schema>"""
+    withLocalFiles ["common.xsd", common] (fun provider ->
+        let types = inlineDefinedTypes provider input
+        for group in ["EuXRoadTypes"; "EuXRoadTest"] do
+            types |> nested group |> nested "Person" |> ignore)
+
+[<Fact>]
+let ``An include that adopts a namespace retains the location of an unresolved import`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+            <xs:include schemaLocation="common.xsd"/>
+        </xs:schema></types></definitions>"""
+    let common = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:import namespace="urn:missing"/>
+    </xs:schema>"""
+    withLocalFiles ["common.xsd", common] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generateInlinePerson provider input)
+        Assert.Contains("common.xsd", error.Message)
+        Assert.Contains("line 2", error.Message))
+
+[<Fact>]
+let ``Local schema references with different queries still identify the same file`` () =
+    let input = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+            <xs:include schemaLocation="types.xsd"/>
+            <xs:include schemaLocation="types.xsd?source=https://example.test/catalog"/>
+        </xs:schema></types></definitions>"""
+    withLocalFiles ["types.xsd", personSchema] (fun provider -> generateInlinePerson provider input)
 
 [<Fact>]
 let ``A remote WSDL can use internal entities without downloading an external DTD`` () =
@@ -234,14 +413,59 @@ let ``The provider loads remote WSDL and resolves each XML schema from the final
             respond stream "application/wsdl+xml" (Encoding.UTF8.GetBytes(description))
         | "/descriptions/service.wsdl" -> write stream "HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\n\r\n"
         | "/descriptions/types.xsd" -> redirect stream "../schemas/base.xsd"
-        | "/schemas/base.xsd" ->
-            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
-                <xs:include schemaLocation="person.xsd"/></xs:schema>"""
+        | "/schemas/base.xsd" -> xml stream (schemaIncluding "person.xsd")
         | "/schemas/person.xsd" -> xml stream personSchema
         | _ -> failwith $"Unexpected {request.Path}")
     use provider = new XRoadServiceProvider(config())
     generatePerson provider server.Uri.AbsoluteUri
     Assert.Equal(5, server.Requests.Length)
+
+[<Fact>]
+let ``Shared and cyclic schema references download each document once, including a redirected import`` () =
+    use server = new Server(fun request stream ->
+        match request.Path with
+        | "/xroad" -> xml stream description
+        | "/types.xsd" -> redirect stream "/version/current.xsd"
+        | "/version/current.xsd" -> redirect stream "/schemas/base.xsd"
+        | "/schemas/base.xsd" ->
+            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+                <xs:import namespace="urn:other" schemaLocation="branch/other.xsd"/>
+                <xs:include schemaLocation="person.xsd"/></xs:schema>"""
+        | "/schemas/branch/other.xsd" ->
+            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:other">
+                <xs:import namespace="http://types.x-road.eu/" schemaLocation="../person.xsd"/></xs:schema>"""
+        | "/schemas/person.xsd" ->
+            xml stream """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+                <xs:include schemaLocation="../types.xsd"/>
+                <xs:include schemaLocation="../version/current.xsd"/>
+                <xs:include schemaLocation="base.xsd"/>
+                <xs:complexType name="Person"/></xs:schema>"""
+        | _ -> failwith $"Unexpected {request.Path}")
+    use provider = new XRoadServiceProvider(config())
+    generatePerson provider server.Uri.AbsoluteUri
+    Assert.Equal(6, server.Requests.Length)
+
+[<Fact>]
+let ``A schema redirect cycle stops before repeating a request`` () =
+    use server = new Server(fun request stream ->
+        match request.Path with
+        | "/xroad" -> xml stream description
+        | "/types.xsd" -> redirect stream "/other.xsd"
+        | "/other.xsd" -> redirect stream "/types.xsd#again"
+        | _ -> failwith $"Unexpected {request.Path}")
+    let error = descriptionError server.Uri
+    Assert.Equal(3, server.Requests.Length)
+    Assert.Contains("xs:import", error.Message)
+    Assert.Contains("redirect", error.Message)
+
+[<Fact>]
+let ``An import that points back to the WSDL reports the invalid schema without downloading it again`` () =
+    use server = new Server(fun request stream ->
+        if request.Path = "/xroad" then redirect stream "/service.wsdl"
+        else xml stream (description.Replace("types.xsd", "/xroad")))
+    let error = descriptionError server.Uri
+    Assert.Contains("XML schema", error.Message)
+    Assert.Equal(2, server.Requests.Length)
 
 [<Fact>]
 let ``A second redirect cannot send a discovery POST to a different port`` () =
@@ -289,7 +513,7 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
     use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", server.Uri.AbsoluteUri)))
     rejected "XML schema" (fun () -> Schema.ProducerDescription.Load(http, wsdl.Uri, "en", []) |> ignore)
     use provider = new XRoadServiceProvider(config())
-    Assert.ThrowsAny<WebException>(fun () -> generateUsingMetaService provider server.Uri |> ignore) |> ignore
+    Assert.ThrowsAny<WebException>(fun () -> generateUsingMetaService provider "" server.Uri |> ignore) |> ignore
     Assert.Empty(server.Requests)
 
 [<Fact>]
@@ -322,8 +546,10 @@ let ``An inline WSDL with an HTTPS namespace has no HTTPS transport`` () =
     let input = description.Replace("http://test.x-road.eu/", "https://test.x-road.eu/").Replace("types.xsd", address.Uri.AbsoluteUri)
     use provider = new XRoadServiceProvider(config())
     let error = Assert.Throws<InvalidOperationException>(fun () ->
-        apply provider "GenerateTypesFromString" [| input; "en"; "" |] |> ignore)
+        generateInline provider input |> ignore)
     Assert.Contains("credentials", error.Message)
+    Assert.Contains(server.Uri.Authority, error.Message)
+    Assert.DoesNotContain("secret", error.ToString())
     Assert.Empty(server.Requests)
 
 [<Fact>]
@@ -336,9 +562,80 @@ let ``An inline WSDL with a relative target namespace cannot trigger a namespace
     </definitions>"""
     use provider = new XRoadServiceProvider(config())
     let error = Assert.Throws<InvalidOperationException>(fun () ->
-        apply provider "GenerateTypesFromString" [| input; "en"; "" |] |> ignore)
+        generateInline provider input |> ignore)
     Assert.Empty(forbidden.Requests)
     Assert.Contains("XML schema", error.Message)
+    Assert.Contains("inline WSDL", error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
+    Assert.Contains("schemaLocation", error.Message)
+
+[<Fact>]
+let ``An unresolved import identifies the containing schema and the missing namespace`` () =
+    let schema = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+        <xs:import namespace="urn:registry:missing"/></xs:schema>"""
+    withLocalFiles ["service.wsdl", description; "types.xsd", schema] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generatePerson provider "service.wsdl")
+        Assert.Contains("types.xsd", error.Message)
+        Assert.Contains("urn:registry:missing", error.Message)
+        Assert.Contains("schemaLocation", error.Message))
+
+[<Theory>]
+[<InlineData("details/missing.xsd")>]
+[<InlineData("bad%00dir/missing.xsd")>]
+let ``An unreadable local include identifies the containing schema and the referenced file`` (reference: string) =
+    let schema = schemaIncluding reference
+    let wsdl = description.Replace("types.xsd", "private-project;v=1/types.xsd")
+    withLocalFiles ["service.wsdl", wsdl; "private-project;v=1/types.xsd", schema] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generatePerson provider "service.wsdl")
+        Assert.Contains("types.xsd", error.Message)
+        Assert.Contains("xs:include", error.Message)
+        Assert.Contains("missing.xsd", error.Message)
+        Assert.DoesNotContain("private-project", error.Message))
+
+[<Theory>]
+[<InlineData("<other/>", "schema")>]
+[<InlineData("<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema' targetNamespace='urn:wrong'/>", "targetNamespace")>]
+let ``An invalid nested schema identifies the include and its file`` (document: string) (reason: string) =
+    let schema = schemaIncluding "details/person.xsd"
+    withLocalFiles ["service.wsdl", description; "types.xsd", schema; "details/person.xsd", document] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generatePerson provider "service.wsdl")
+        Assert.Contains("types.xsd", error.Message)
+        Assert.Contains("person.xsd", error.Message)
+        Assert.Contains("include", error.Message)
+        Assert.Contains(reason, error.Message))
+
+[<Theory>]
+[<InlineData("schemas/2026-types.xsd?token=abc/private-token", "2026-types.xsd")>]
+[<InlineData("private-project;v=1/types.xsd;jsessionid=private-session", "types.xsd")>]
+[<InlineData("//server.test/schemas/private-token", "server.test")>]
+let ``A relative schema in a getWsdl attachment requires SchemaBaseUri even with an HTTP targetNamespace`` (reference: string) (expected: string) =
+    withHttpTargetNamespace (fun input ->
+        let wsdl = input.Replace("types.xsd", reference)
+        use provider = new XRoadServiceProvider(config())
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            replyWithWsdl wsdl (generateUsingMetaService provider "") |> ignore)
+        Assert.Contains("getWsdl", error.Message)
+        Assert.Contains(expected, error.Message)
+        Assert.Contains("SchemaBaseUri", error.Message)
+        Assert.DoesNotContain("private-", error.ToString()))
+
+[<Fact>]
+let ``SchemaBaseUri locates an XML schema beside a local copy of the getWsdl attachment`` () =
+    withPersonSchema (fun provider path ->
+        let input = description.Replace("types.xsd", Path.GetFileName(path))
+        let baseUri = Uri(Uri(path), "service.wsdl").AbsoluteUri
+        let root, _ = replyWithWsdl input (generateUsingMetaService provider baseUri)
+        assertPerson root)
+
+[<Fact>]
+let ``SchemaBaseUri cannot authorize a different server for a getWsdl attachment`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        replyWithWsdl description (generateUsingMetaService provider forbidden.Uri.AbsoluteUri) |> ignore)
+    Assert.Empty(forbidden.Requests)
+    Assert.Contains("getWsdl", error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
 
 [<Fact>]
 let ``A getWsdl attachment retrieved over HTTPS cannot import an HTTP schema`` () =
@@ -348,6 +645,9 @@ let ``A getWsdl attachment retrieved over HTTPS cannot import an HTTP schema`` (
     let error = Assert.Throws<InvalidOperationException>(fun () ->
         Schema.ProducerDescription.Load(http, document, "en", [], securityServerUri = Uri("https://server.test/xroad")) |> ignore)
     Assert.Contains("downgrade", error.Message)
+    Assert.Contains("getWsdl", error.Message)
+    Assert.Contains("import", error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
     Assert.Empty(forbidden.Requests)
 
 [<Fact>]
@@ -399,6 +699,58 @@ let private checkDiagnostic (operation: string) (reason: string) (diagnostic: st
     Assert.Contains(operation, diagnostic)
     Assert.Contains(reason, diagnostic)
     assertRedacted diagnostic
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Local diagnostics omit session identifiers from referenced and containing files`` (exists: bool) =
+    let path = "types.xsd;jsessionid=private-session"
+    let files = if exists then [path, schemaIncluding "missing.xsd"] else []
+    withLocalFiles files (fun provider ->
+        let input = description.Replace("types.xsd", path)
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generateInlinePerson provider input)
+        assertRedacted (error.ToString())
+        Assert.Contains("types.xsd", error.Message))
+
+[<Theory>]
+[<InlineData("?token=abc/private-token")>]
+[<InlineData(";jsessionid=abc%2Fprivate-session")>]
+[<InlineData("%3Bjsessionid=abc%2Fprivate-session")>]
+let ``A missing absolute schema reports the filename without query or session data`` (suffix: string) =
+    let path = Path.Combine(Path.GetTempPath(), string (Guid.NewGuid()), "missing.xsd")
+    use provider = new XRoadServiceProvider(config())
+    for location in [path; Uri(path).AbsoluteUri] do
+        let input = description.Replace("types.xsd", location + suffix)
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generateInline provider input |> ignore)
+        checkDiagnostic "inline WSDL" "missing.xsd" (error.ToString())
+
+[<Fact>]
+let ``A containing schema keeps its diagnostic filename across an escaped separator`` () =
+    let input = description.Replace("types.xsd", "types.xsd;jsessionid=abc%2Fprivate-session")
+    withLocalFiles ["types.xsd;jsessionid=abc/private-session", schemaIncluding "missing.xsd"] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generateInline provider input |> ignore)
+        checkDiagnostic "types.xsd" "missing.xsd" (error.ToString()))
+
+[<Fact>]
+let ``Whitespace around a file URI in schemaLocation is ignored`` () =
+    withPersonSchema (fun provider path ->
+        generateInlinePerson provider (description.Replace("types.xsd", $" {Uri(path).AbsoluteUri} ")))
+
+[<Fact>]
+let ``A blocked network share identifies the server without disclosing its path`` () =
+    let input = description.Replace("types.xsd", "file://files.example/private-folder/person.xsd")
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<InvalidOperationException>(fun () -> generateInline provider input |> ignore)
+    checkDiagnostic "inline WSDL" "files.example" (error.ToString())
+
+[<Theory>]
+[<InlineData("https://private-user:private-password@example.test:bad/service.wsdl")>]
+[<InlineData("https:/private-user:private-password@example.test/service.wsdl")>]
+let ``A malformed WSDL URL cannot expose credentials in a local file diagnostic`` (url: string) =
+    withLocalFiles [] (fun provider ->
+        let error = Assert.ThrowsAny<Exception>(fun () -> generateFromLocation provider url |> ignore)
+        assertRedacted (error.ToString())
+        Assert.Contains("WSDL", error.Message))
 
 [<Fact>]
 let ``Providers reject credentials before contacting a security server, WSDL or schema address`` () =
@@ -472,7 +824,7 @@ let ``Discovery reports SOAP faults without displaying the fault text`` operatio
 let ``A redirect to a different origin is rejected before contacting its target`` operation =
     use forbidden = new Server(fun _ stream -> xml stream "")
     let target = Uri(forbidden.Uri, "/private-session?token=private-token")
-    checkDownloadFailure operation "redirect" (fun stream -> redirect stream target.AbsoluteUri)
+    checkDownloadFailure operation $"redirect to {target.GetLeftPart(UriPartial.Authority)}" (fun stream -> redirect stream target.AbsoluteUri)
     Assert.Empty(forbidden.Requests)
 
 [<Fact>]
@@ -494,6 +846,9 @@ let ``An XML schema import mismatch omits credentials from both namespaces`` () 
                 targetNamespace="https://private-user:secret@actual.test/"/>""")
     let error = descriptionError server.Uri
     Assert.Contains("targetNamespace", error.Message)
+    Assert.Contains("import", error.Message)
+    Assert.Contains("line 3", error.Message)
+    Assert.Contains(server.Uri.Authority, error.Message)
     Assert.DoesNotContain("secret", error.ToString())
     Assert.DoesNotContain("private-user", error.ToString())
 
@@ -525,6 +880,17 @@ let sensitiveReferences =
         "types.xsd?token=private-token",
         "https://external.test/schema?token=private-token",
         "https://external.test/schema;jsessionid=private-session")
+
+[<Fact>]
+let ``An invalid nested schema URL reports the reference without exposing the request path`` () =
+    checkSchemaError "schemaLocation" """<xs:schema targetNamespace="urn:example">
+        <xs:include schemaLocation="https://example.test:bad/private-session"/></xs:schema>"""
+
+[<Theory>]
+[<MemberData(nameof sensitiveReferences)>]
+let ``An unresolved import omits sensitive parts of the namespace identifier`` (ns: string) =
+    checkSchemaError "schemaLocation" $"""<xs:schema targetNamespace="urn:example">
+        <xs:import namespace="{ns}"/></xs:schema>"""
 
 [<Theory>]
 [<MemberData(nameof sensitiveReferences)>]
@@ -570,8 +936,8 @@ let ``Generated type errors omit credentials from the namespace of an unresolved
         Assert.Contains("MissingType", error)
         assertRedacted error
     use provider = new XRoadServiceProvider(config())
-    apply provider "GenerateTypesFromString" [| document; "en"; "" |] |> check
+    generateInline provider document |> check
     use server = new Server(fun _ stream -> xml stream document)
-    apply provider "GenerateTypesUsingServiceDescription" [| server.Uri.AbsoluteUri; "en"; "" |] |> check
-    let fromAttachment, _ = replyWithWsdl document (generateUsingMetaService provider)
+    generateFromLocation provider server.Uri.AbsoluteUri |> check
+    let fromAttachment, _ = replyWithWsdl document (generateUsingMetaService provider "")
     check fromAttachment
