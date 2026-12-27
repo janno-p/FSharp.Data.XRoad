@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk" DefaultTargets="Compare">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Runtime Include="netstandard2.0;netstandard2.1;net472">
+      <AssemblyPath>src/FSharp.Data.XRoad/bin/Release/%(Identity)/FSharp.Data.XRoad.dll</AssemblyPath>
+      <Baseline>$(BaselineRoot)/%(AssemblyPath)</Baseline>
+      <Current>$(MSBuildThisFileDirectory)../%(AssemblyPath)</Current>
+    </Runtime>
+  </ItemGroup>
+
+  <Target Name="Compare" DependsOnTargets="CollectApiCompatInputs">
+    <Error Condition="!Exists('%(Runtime.Baseline)')" Text="Missing baseline assembly: %(Runtime.Baseline)" />
+    <Error Condition="!Exists('%(Runtime.Current)')" Text="Missing working tree assembly: %(Runtime.Current)" />
+    <Message Importance="high" Text="Comparing public runtime API for %(Runtime.Identity)" />
+    <ValidateAssembliesTask
+      LeftAssemblies="%(Runtime.Baseline)"
+      RightAssemblies="%(Runtime.Current)"
+      RoslynAssembliesPath="$(RoslynAssembliesPath)"
+      EnableStrictMode="true"
+      EnableRuleCannotChangeParameterName="true"
+      ContinueOnError="ErrorAndContinue" />
+  </Target>
+</Project>

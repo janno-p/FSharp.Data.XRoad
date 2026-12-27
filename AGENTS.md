@@ -10,6 +10,7 @@
 - For long provider diagnostics such as `FS3033`, keep the full log and the build exit status while limiting each displayed line: `bash -o pipefail -c 'dotnet build 2>&1 | tee build.log | cut -c1-400'`.
 - Live tests skip when `Host` is blank. Set it in the gitignored `tests/FSharp.Data.XRoad.DesignTime.Tests/appsettings.user.json` to use a security server that supports the `ee-dev` identifiers in `Library.fs`.
 - To verify the package and generated F# and C# contracts, run `dotnet build -c Release --no-restore` then `pwsh -NoProfile -File tests/Test-Package.ps1`. The isolated consumers in `tests/Package` use NuGet directly. `Contracts` references only the `FSharp.Data.XRoad` package; `App` references only `Contracts`.
+- When the public runtime API must stay unchanged, run `pwsh -NoProfile -File tests/Test-ApiCompatibility.ps1 -Base <commit>`. It builds the trusted Git revision and the working tree and compares all three targets.
 
 ## Type provider wiring
 
