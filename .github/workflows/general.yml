@@ -30,9 +30,9 @@ jobs:
     - name: Run tests
       run: dotnet test
     - run: dotnet build --configuration Release --no-restore
-    - name: Pack and test the F# and C# consumers
+    - name: Pack and build the F# and C# consumers offline after restore
       shell: pwsh
-      run: ./tests/Test-Package.ps1
+      run: ./tests/Test-Package.ps1 -IsolateNetwork
 
   windows-test:
     runs-on: windows-latest

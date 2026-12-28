@@ -41,7 +41,14 @@ try {
         Push-Location -LiteralPath $directory
         try {
             Write-Host "Building from $directory"
-            if ($IsolateNetwork) {
+            if ($IsolateNetwork -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+                # Hosted Ubuntu can restrict user namespaces. Create only the network
+                # namespace as root, then drop privileges before running the build.
+                $uid = id -u
+                $gid = id -g
+                sudo -n /usr/bin/unshare --net --setgid $gid --setuid $uid -- `
+                    /usr/bin/env "HOME=$HOME" "PATH=$env:PATH" dotnet @build
+            } elseif ($IsolateNetwork) {
                 unshare --user --map-current-user --net dotnet @build
             } else {
                 dotnet @build
