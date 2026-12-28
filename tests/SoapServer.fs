@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.IO
 open System.Net
+open System.Net.Http
 open System.Net.Security
 open System.Net.Sockets
 open System.Security.Authentication
@@ -40,6 +41,10 @@ let private readRequest (stream: Stream) =
 let respond (stream: Stream) contentType (body: byte[]) =
     write stream $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"
     stream.Write(body, 0, body.Length)
+
+// Send only the headers so the provider must check the length before reading the body.
+let oversizedXml stream =
+    write stream "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 2147483648\r\nConnection: close\r\n\r\n"
 
 let waitForDisconnect (stream: Stream) =
     try
@@ -115,7 +120,8 @@ let multipartBody parts =
     |> String.concat "\r\n"
     |> Encoding.UTF8.GetBytes
 
-let replyWithWsdl (description: string) call =
+// Keep the raw header and bytes available to both loopback servers and HTTP handlers.
+let wsdlResponse (description: string) =
     let envelope = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:x="http://x-road.eu/xsd/xroad.xsd">
         <s:Body><x:getWsdlResponse><x:serviceCode>lookup</x:serviceCode><x:serviceVersion>v1</x:serviceVersion></x:getWsdlResponse></s:Body>
     </s:Envelope>"""
@@ -125,4 +131,34 @@ let replyWithWsdl (description: string) call =
           "Content-Transfer-Encoding: base64"; ""; Convert.ToBase64String(Encoding.UTF8.GetBytes(description)) ]
     ]
     // The existing transport accepts an unquoted MIME type parameter.
-    reply """multipart/related; type=text/xml; start="<root>"; boundary=parts""" body call
+    """multipart/related; type=text/xml; start="<root>"; boundary=parts""", body
+
+let replyWithWsdl description call =
+    let contentType, body = wsdlResponse description
+    reply contentType body call
+
+let wsdlHttpResponse description =
+    let contentType, body = wsdlResponse description
+    let content = new ByteArrayContent(body)
+    content.Headers.TryAddWithoutValidation("Content-Type", contentType) |> ignore
+    new HttpResponseMessage(Content = content)
+
+let malformedWsdlResponses =
+    let cases = Xunit.TheoryData<string, string, byte[]>()
+    let envelope body =
+        $"""<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">{body}</s:Envelope>"""
+        |> Encoding.UTF8.GetBytes
+    cases.Add("Soap body element was not found", "text/xml", envelope "")
+    cases.Add("Soap message has empty payload", "text/xml", envelope "<s:Body/>")
+    cases.Add("Unexpected end of multipart message", "multipart/related; boundary=parts",
+              Encoding.UTF8.GetBytes("--parts\r\nContent-Type: text/xml\r\n\r\n<private-data/>"))
+    cases.Add("Expected one multipart root", """multipart/related; start="<missing>"; boundary=parts""",
+              multipartBody [[ "Content-ID: <root>"; ""; "<private-data/>" ]])
+    cases
+
+// A network deadline cannot stop a parser that loops on an already buffered response.
+let checkMalformedResponse (check: unit -> unit) =
+    let pending = Task.Run(Action check)
+    if Task.WaitAny([| pending |], TimeSpan.FromSeconds(5.)) = -1 then
+        raise (TimeoutException("The SOAP reader did not stop at the end of the response."))
+    pending.GetAwaiter().GetResult()
