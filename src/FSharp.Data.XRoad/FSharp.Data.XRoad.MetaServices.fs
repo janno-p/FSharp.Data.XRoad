@@ -28,11 +28,25 @@ type internal MetaServicesEndpoint (uri) =
 module Runtime =
     open System
     open System.IO
+    open System.Reflection
 
-    let internal openWsdlStream uri (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) : Stream =
+    let private createWsdlRequest (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) =
         let serviceVersion = match serviceId.ServiceVersion with "" -> Optional.Option.None<_>() | value -> Optional.Option.Some<_>(value)
         let header = XRoadHeader(Client = clientId, Producer = serviceId.Owner, ProtocolVersion = "4.0", UserId = "")
         let request = GetWsdl(ServiceCode = serviceId.ServiceCode, ServiceVersion = serviceVersion)
+        header, request
+
+    // Let the provider use the same SOAP contract with its own HTTP transport.
+    let internal prepareWsdlCall clientId serviceId =
+        let header, request = createWsdlRequest clientId serviceId
+        let flags = BindingFlags.Instance ||| BindingFlags.Public ||| BindingFlags.NonPublic
+        let map = typeof<MetaServicesEndpoint>.GetMethod("GetWsdl", flags) |> Emit.getMethodMap
+        let message = SoapMessage.serialize map NodaTime.Offset.Zero header [| request |]
+        let readParts contentType body = SoapMessage.deserialize map NodaTime.Offset.Zero contentType body |> snd
+        message.Body, readParts
+
+    let internal openWsdlStream uri clientId serviceId : Stream =
+        let header, request = createWsdlRequest clientId serviceId
         let endpoint = MetaServicesEndpoint(Uri(uri))
         let response = endpoint.GetWsdl(header, request)
         response.Parts[0].OpenStream()

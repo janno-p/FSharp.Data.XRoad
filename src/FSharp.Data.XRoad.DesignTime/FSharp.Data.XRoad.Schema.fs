@@ -943,24 +943,31 @@ module Parser =
             source |> Option.iter (fun uri -> Http.checkDowngrade context uri target)
             if target.UserInfo <> "" then
                 invalidOp $"{context}: credentials in the XML schema address at {Http.origin target} are not supported."
-            if not target.IsFile && Option.forall (fun (uri: Uri) -> uri.IsFile) source then
-                invalidOp $"{context}: remote XML schema at {Http.origin target} is blocked. Specify a local schemaLocation."
+            if target.IsFile then
+                // A relative path has neither a leading separator nor a scheme or drive
+                // in its first segment. Uri can otherwise resolve file:/path on the base drive.
+                let relativeFilePath () =
+                    let path = location.Split([| '?'; '#' |], 2)[0]
+                    // A fragment or query alone keeps the explicitly supplied base file.
+                    if path = "" then true
+                    else
+                        let first = path.Split([| '/'; '\\' |], 2)[0]
+                        first <> "" && not (first.Contains(":")) && not (Uri.TryCreate(location, UriKind.Absolute) |> fst)
+                match this with
+                | InlineWsdl _ -> ()
+                | FromUri uri when uri.IsFile -> ()
+                | Attachment (_, Some baseUri) when baseUri.IsFile && relativeFilePath () -> ()
+                | _ -> invalidOp $"{context}: a remote document cannot select a local file for an XML schema."
             // An absolute path in schemaLocation is also a URI reference. Give it an
             // explicit file scheme so Uri separates the query and fragment from the path.
             if Http.isImplicitFileUri target && not target.IsUnc then
                 Uri.TryCreate("file:///" + target.OriginalString.TrimStart('/'), UriKind.Absolute) |> schemaUri
             else target
 
-        member this.CheckSchemaOrigin(target: Uri, context: string) =
-            match this with
-            | Attachment (server, _) when not target.IsFile && Http.origin target <> Http.origin server ->
-                invalidOp $"{context}: XML schema at {Http.origin target} is outside the getWsdl security server's origin."
-            | _ -> ()
-
     let private describeNamespace (ns: string) =
         match Uri.TryCreate(ns, UriKind.Absolute) with
         | _ when ns = "" -> "(no namespace)"
-        | true, uri when uri.Scheme = "http" || uri.Scheme = "https" -> Http.origin uri
+        | true, uri when Http.isHttp uri -> Http.origin uri
         | _ when ns |> Seq.forall (fun c -> Char.IsLetterOrDigit(c) || "._:-".Contains(string c)) -> ns
         | _ -> "(redacted)"
 
@@ -1008,7 +1015,6 @@ module Parser =
                 | Include _, None -> invalidOp $"{context}: specify schemaLocation for the included XML schema."
                 | _, Some location ->
                     let uri = parent.Resolve(location, context)
-                    documentLocation.CheckSchemaOrigin(uri, context)
                     let effectiveUri, document = loadDocument $"XML schema referenced by {context}" uri
                     let source = FromUri effectiveUri
                     match document.Element(XName.Get("schema", XmlNamespace.Xsd)) with
@@ -1033,30 +1039,37 @@ module Parser =
                     invalidOp $"{context}: unresolved XML schema import for `{describeNamespace ns}`. Supply a schema for this namespace or specify schemaLocation."
             mergedSchemas |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq
 
+type internal GenerationOptions =
+    { LanguageCode: string
+      OperationFilter: string list
+      AllowedSchemaOrigins: Set<Http.Origin> }
+
 /// Combines operations and types documented in producer definitions.
 type internal ProducerDescription =
     { LanguageCode: string
       TypeSchemas: Map<string, SchemaNode>
       Services: Service list }
 
-    static member private Parse(loadDocument, document: XDocument, location, languageCode, operationFilter) =
+    static member private Parse(loadDocument, document: XDocument, location, options: GenerationOptions) =
         match document.Element(XName.Get("definitions", XmlNamespace.Wsdl)) with
         | null -> failwith "Invalid WSDL document (`definitions` element not found)."
         | definitions ->
-            { LanguageCode = languageCode
-              Services = definitions |> parseServices languageCode operationFilter
+            { LanguageCode = options.LanguageCode
+              Services = definitions |> parseServices options.LanguageCode options.OperationFilter
               TypeSchemas = definitions |> Parser.parseSchema loadDocument location }
 
-    static member Load(http: Http.Client, uri: Uri, languageCode, operationFilter) =
-        let loadDocument = http.CreateDocumentLoader()
+    static member Load(http: Http.Client, uri: Uri, options: GenerationOptions) =
+        let loadDocument = http.CreateDocumentLoader(source = uri, allowedSchemaOrigins = options.AllowedSchemaOrigins)
         let effectiveUri, document = loadDocument "WSDL" uri
         let location = Parser.DocumentLocation.FromUri(effectiveUri)
-        ProducerDescription.Parse(loadDocument, document, location, languageCode, operationFilter)
+        ProducerDescription.Parse(loadDocument, document, location, options)
 
-    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, resolutionFolder: string) =
+    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, resolutionFolder: string) =
         let location = Parser.DocumentLocation.InlineWsdl resolutionFolder
-        ProducerDescription.Parse(http.CreateDocumentLoader(), document, location, languageCode, operationFilter)
+        let loadDocument = http.CreateDocumentLoader(allowedSchemaOrigins = options.AllowedSchemaOrigins)
+        ProducerDescription.Parse(loadDocument, document, location, options)
 
-    static member Load(http: Http.Client, document: XDocument, languageCode, operationFilter, securityServerUri: Uri, ?schemaBaseUri: Uri) =
+    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, securityServerUri: Uri, ?schemaBaseUri: Uri) =
         let location = Parser.DocumentLocation.Attachment(securityServerUri, schemaBaseUri)
-        ProducerDescription.Parse(http.CreateDocumentLoader(), document, location, languageCode, operationFilter)
+        let loadDocument = http.CreateDocumentLoader(source = securityServerUri, allowedSchemaOrigins = options.AllowedSchemaOrigins)
+        ProducerDescription.Parse(loadDocument, document, location, options)

@@ -22,6 +22,11 @@ open Xunit
 let private client = XRoadMemberIdentifier("EE", "GOV", "123", "client")
 let private producer = XRoadMemberIdentifier("EE", "GOV", "456")
 
+let private options origins : Schema.GenerationOptions =
+    { LanguageCode = "en"
+      OperationFilter = []
+      AllowedSchemaOrigins = Http.parseSchemaOrigins origins }
+
 let private config () =
     let references =
         [| typeof<obj>; typeof<Uri>; typeof<unit>; typeof<XRoadMemberIdentifier> |]
@@ -36,12 +41,16 @@ let private apply (provider: ITypeProvider) name arguments =
 let private instance provider (uri: Uri) =
     apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
 
-let private generateUsingMetaService provider (schemaBaseUri: string) (uri: Uri) =
+let private generateUsingMetaServiceWithOrigins provider (origins: string) (schemaBaseUri: string) (uri: Uri) =
     apply provider "GenerateTypesUsingMetaService"
-        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; ""; schemaBaseUri |]
+        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; ""; schemaBaseUri; origins |]
 
-let private generateFromLocation provider (source: string) =
-    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; "" |]
+let private generateUsingMetaService provider = generateUsingMetaServiceWithOrigins provider ""
+
+let private generateFromLocationWithOrigins provider (origins: string) (source: string) =
+    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; ""; origins |]
+
+let private generateFromLocation provider = generateFromLocationWithOrigins provider ""
 
 let private descriptionError (uri: Uri) =
     use provider = new XRoadServiceProvider(config())
@@ -175,14 +184,22 @@ let private schemaIncluding location =
     $"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
         <xs:include schemaLocation="{location}"/></xs:schema>"""
 
+let private wsdlWithSchemaRedirect (destination: Uri) (request: Request) stream =
+    match request.Path with
+    | "/xroad" -> xml stream description
+    | "/types.xsd" -> redirect stream destination.AbsoluteUri
+    | _ -> failwith $"Unexpected {request.Path}"
+
 let private assertPerson root =
     root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Person" |> ignore
 
 let private generatePerson provider source =
     generateFromLocation provider source |> assertPerson
 
-let private generateInline provider (input: string) =
-    apply provider "GenerateTypesFromString" [| input; "en"; "" |]
+let private generateInlineWithOrigins provider (origins: string) (input: string) =
+    apply provider "GenerateTypesFromString" [| input; "en"; ""; origins |]
+
+let private generateInline provider = generateInlineWithOrigins provider ""
 
 let private generateInlinePerson provider input =
     generateInline provider input |> assertPerson
@@ -246,6 +263,100 @@ let ``Local and inline WSDL block remote XML schemas before sending a request`` 
         blocked "person.wsdl" generatePerson "person.wsdl"
         blocked "types.xsd" generatePerson "nested.wsdl")
     Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``AllowedSchemaOrigins permits imports and includes for local, inline, remote and getWsdl descriptions`` () =
+    use types = new Server(fun _ stream -> xml stream personSchema)
+    use index = new Server(fun _ stream -> xml stream (schemaIncluding types.Uri.AbsoluteUri))
+    let origins = $"HTTP://{index.Uri.Authority}, https://[::1]:443, https://eu--schemas.bücher.xn--bcher-kva.example, http://{types.Uri.Authority}"
+    let wsdl = description.Replace("types.xsd", index.Uri.AbsoluteUri)
+    use remote = new Server(fun _ stream -> xml stream wsdl)
+    withLocalFiles ["service.wsdl", wsdl] (fun provider ->
+        generateFromLocationWithOrigins provider origins "service.wsdl" |> assertPerson
+        generateInlineWithOrigins provider origins wsdl |> assertPerson
+        generateFromLocationWithOrigins provider origins remote.Uri.AbsoluteUri |> assertPerson
+        let generate = generateUsingMetaServiceWithOrigins provider origins index.Uri.AbsoluteUri
+        let root, _ = replyWithWsdl description generate
+        assertPerson root
+        // A second use of the same type name and WSDL must respect the new permissions.
+        Assert.Throws<InvalidOperationException>(fun () -> generateInlinePerson provider wsdl) |> ignore)
+    Assert.Equal(4, index.Requests.Length)
+    Assert.Equal(4, types.Requests.Length)
+
+[<Fact>]
+let ``An allowed remote XML schema cannot include a local file`` () =
+    withPersonSchema (fun provider path ->
+        use remote = new Server(fun _ stream -> xml stream (schemaIncluding (Uri(path).AbsoluteUri)))
+        let input = description.Replace("types.xsd", remote.Uri.AbsoluteUri)
+        let origin = remote.Uri.GetLeftPart(UriPartial.Authority)
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            generateInlineWithOrigins provider origin input |> ignore)
+        Assert.Contains("xs:include", error.Message)
+        Assert.Contains("local file", error.Message)
+        Assert.DoesNotContain(path, error.ToString()))
+
+[<Fact>]
+let ``A rewritten hostname cannot grant implicit WSDL access or match an authorized schema origin`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    let alias = $"http://loopback:{forbidden.Uri.Port}/document"
+    use provider = new XRoadServiceProvider(config())
+    let blocked load =
+        let error = Assert.Throws<InvalidOperationException>(Action load)
+        Assert.Contains("host", error.Message)
+        Assert.Empty(forbidden.Requests)
+    blocked (fun () -> generateFromLocation provider alias |> ignore)
+    let origins = $"http://localhost:{forbidden.Uri.Port}"
+    let input = description.Replace("types.xsd", alias)
+    blocked (fun () -> generateInlineWithOrigins provider origins input |> ignore)
+    use redirector = new Server(fun _ stream -> redirect stream alias)
+    blocked (fun () -> generateFromLocationWithOrigins provider origins redirector.Uri.AbsoluteUri |> ignore)
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        generateUsingMetaServiceWithOrigins provider origins alias forbidden.Uri |> ignore)
+    Assert.Contains("SchemaBaseUri", error.Message)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``An invisible joiner in a schema host is rejected even when IDN conversion preserves it`` () =
+    let address = "https://a\u094D\u200Db.example/schemas/"
+    use provider = new XRoadServiceProvider(config())
+    let wsdl = description.Replace("types.xsd", address)
+    let schemaError = Assert.Throws<InvalidOperationException>(fun () -> generateInline provider wsdl |> ignore)
+    Assert.Contains("Invalid HTTP host", schemaError.Message)
+
+[<Theory>]
+[<InlineData("https://a\u094D\u200Db.example/schemas/")>]
+[<InlineData("http://[::1/64]:8080/schemas/")>]
+[<InlineData("http://[::1%]:8080/schemas/")>]
+let ``SchemaBaseUri rejects hidden characters and IPv6 prefixes before the meta service call`` (address: string) =
+    use provider = new XRoadServiceProvider(config())
+    use forbidden = new Server(fun _ stream -> xml stream "<unexpected/>")
+    let baseError = Assert.Throws<InvalidOperationException>(fun () ->
+        generateUsingMetaService provider address forbidden.Uri |> ignore)
+    Assert.Contains("SchemaBaseUri", baseError.Message)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``Discovery validates the original host before resolving list addresses`` () =
+    use forbidden = new Server(fun _ stream -> xml stream clients)
+    let alias = $"http://loopback:{forbidden.Uri.Port}/xroad"
+    use provider = new XRoadInstanceProvider(config())
+    let root = apply provider "LoadXRoadInstance" [| alias; "MEMBER:EE/GOV/123"; false |]
+    for group in ["Producers"; "CentralServices"] do
+        let error = root |> nested group |> literal "<Note>"
+        Assert.Contains("host", error)
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``A remote WSDL cannot import an XML schema from another port by default`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    let remote = forbidden.Uri.AbsoluteUri + "?token=private-token"
+    use server = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", remote)))
+    let error = descriptionError server.Uri
+    Assert.Empty(forbidden.Requests)
+    Assert.Contains("xs:import", error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
+    Assert.Contains("AllowedSchemaOrigins", error.Message)
+    Assert.DoesNotContain("private-token", error.ToString())
 
 [<Fact>]
 let ``Local WSDL and schema files can be reopened exclusively after generation`` () =
@@ -421,6 +532,57 @@ let ``The provider loads remote WSDL and resolves each XML schema from the final
     Assert.Equal(5, server.Requests.Length)
 
 [<Fact>]
+let ``An authorized WSDL redirect resolves relative imports at the destination without forwarding cookies`` () =
+    use allowed = new Server(fun request stream ->
+        match request.Path with
+        | "/contracts/service.wsdl" -> xml stream description
+        | "/contracts/types.xsd" -> xml stream personSchema
+        | _ -> failwith $"Unexpected {request.Path}")
+    let target = Uri(allowed.Uri, "/contracts/service.wsdl")
+    use server = new Server(fun _ stream ->
+        write stream $"HTTP/1.1 302 Found\r\nLocation: {target}\r\nSet-Cookie: token=private-token; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    use provider = new XRoadServiceProvider(config())
+    let origins = allowed.Uri.GetLeftPart(UriPartial.Authority)
+    generateFromLocationWithOrigins provider origins server.Uri.AbsoluteUri |> assertPerson
+    Assert.Equal(2, allowed.Requests.Length)
+    for request in allowed.Requests do
+        Assert.DoesNotContain("private-token", String.concat "\n" request.Headers)
+
+[<Fact>]
+let ``An allowed XML schema cannot import from an unlisted scheme, host or port`` () =
+    use forbidden = new Server(fun _ stream -> xml stream "<unexpected/>")
+    let schema = $"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
+        <xs:import namespace="urn:other" schemaLocation="//{forbidden.Uri.Authority}/other.xsd"/>
+        <xs:complexType name="Person"/></xs:schema>"""
+    use allowed = new Server(fun _ stream -> xml stream schema)
+    use server = new Server(wsdlWithSchemaRedirect allowed.Uri)
+    use provider = new XRoadServiceProvider(config())
+    let origins = $"http://{allowed.Uri.Authority}, https://{forbidden.Uri.Authority}, http://localhost:{forbidden.Uri.Port}"
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        generateFromLocationWithOrigins provider origins server.Uri.AbsoluteUri |> ignore)
+    Assert.Single(allowed.Requests) |> ignore
+    Assert.Empty(forbidden.Requests)
+    Assert.Contains("xs:import", error.Message)
+    Assert.Contains(allowed.Uri.Authority, error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
+    Assert.Contains("AllowedSchemaOrigins", error.Message)
+
+[<Fact>]
+let ``An authorized schema redirect cannot redirect again to an unlisted port`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    use allowed = new Server(fun _ stream -> redirect stream (forbidden.Uri.AbsoluteUri + "?token=private-token"))
+    use server = new Server(wsdlWithSchemaRedirect allowed.Uri)
+    use provider = new XRoadServiceProvider(config())
+    let origins = allowed.Uri.GetLeftPart(UriPartial.Authority)
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        generateFromLocationWithOrigins provider origins server.Uri.AbsoluteUri |> ignore)
+    Assert.Single(allowed.Requests) |> ignore
+    Assert.Empty(forbidden.Requests)
+    Assert.Contains("redirect", error.Message)
+    Assert.Contains(forbidden.Uri.Authority, error.Message)
+    Assert.DoesNotContain("private-token", error.ToString())
+
+[<Fact>]
 let ``Shared and cyclic schema references download each document once, including a redirected import`` () =
     use server = new Server(fun request stream ->
         match request.Path with
@@ -467,18 +629,32 @@ let ``An import that points back to the WSDL reports the invalid schema without 
     Assert.Contains("XML schema", error.Message)
     Assert.Equal(2, server.Requests.Length)
 
-[<Fact>]
-let ``A second redirect cannot send a discovery POST to a different port`` () =
-    use forbidden = new Server(fun _ stream -> xml stream methods)
+[<Theory>]
+[<InlineData("getWsdl")>]
+[<InlineData("listMethods")>]
+let ``A second redirect cannot send a meta service POST to a different port`` (operation: string) =
+    use forbidden = new Server(fun _ stream -> xml stream "<unexpected/>")
     use server = new Server(fun request stream ->
-        redirect stream (if request.Path = "/xroad" then "/next" else forbidden.Uri.AbsoluteUri))
-    use http = new Http.Client()
-    let error = Assert.Throws<InvalidOperationException>(fun () -> http.ListMethods server.Uri client producer |> ignore)
-    Assert.Contains("redirect", error.Message)
+        if request.Path = "/xroad" then redirect stream "/next"
+        else redirect stream (forbidden.Uri.AbsoluteUri + "?token=private-token"))
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        match operation with
+        | "getWsdl" ->
+            use provider = new XRoadServiceProvider(config())
+            // Permission for schemas does not authorize the POST.
+            let origins = forbidden.Uri.GetLeftPart(UriPartial.Authority)
+            generateUsingMetaServiceWithOrigins provider origins "" server.Uri |> ignore
+        | "listMethods" ->
+            use http = new Http.Client()
+            http.ListMethods server.Uri client producer |> ignore
+        | _ -> failwith $"Unexpected operation {operation}")
+    Assert.Empty(forbidden.Requests)
     Assert.Equal(2, server.Requests.Length)
     Assert.Equal("POST", server.Requests[1].Method)
     Assert.Equal<byte>(server.Requests[0].Body, server.Requests[1].Body)
-    Assert.Empty(forbidden.Requests)
+    Assert.Contains(operation, error.Message)
+    Assert.Contains("redirect", error.Message)
+    Assert.DoesNotContain("private-token", error.ToString())
 
 let private certificate () =
     use key = RSA.Create()
@@ -509,12 +685,38 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
     rejected "listClients" (fun () -> http.ListClients server.Uri "EE" false |> ignore)
     rejected "listCentralServices" (fun () -> http.ListCentralServices server.Uri "EE" false |> ignore)
     rejected "listMethods" (fun () -> http.ListMethods server.Uri client producer |> ignore)
-    rejected "WSDL" (fun () -> Schema.ProducerDescription.Load(http, server.Uri, "en", []) |> ignore)
-    use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", server.Uri.AbsoluteUri)))
-    rejected "XML schema" (fun () -> Schema.ProducerDescription.Load(http, wsdl.Uri, "en", []) |> ignore)
+    rejected "WSDL" (fun () -> Schema.ProducerDescription.Load(http, server.Uri, options "") |> ignore)
     use provider = new XRoadServiceProvider(config())
-    Assert.ThrowsAny<WebException>(fun () -> generateUsingMetaService provider "" server.Uri |> ignore) |> ignore
+    use wsdl = new Server(wsdlWithSchemaRedirect server.Uri)
+    let origins = server.Uri.GetLeftPart(UriPartial.Authority)
+    rejected "XML schema" (fun () -> generateFromLocationWithOrigins provider origins wsdl.Uri.AbsoluteUri |> ignore)
+    rejected "getWsdl" (fun () -> generateUsingMetaService provider "" server.Uri |> ignore)
     Assert.Empty(server.Requests)
+
+let private trusting (cert: X509Certificate2) =
+    // Trust just the fixture certificate on this test client. Leave platform trust unchanged.
+    let handler = new HttpClientHandler()
+    handler.ServerCertificateCustomValidationCallback <- fun _ actual _ errors ->
+        errors = SslPolicyErrors.RemoteCertificateChainErrors && cert.Equals(actual)
+    new Http.Client(handler = handler)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``An authorized schema origin cannot inherit a certificate exception from the WSDL port`` (viaRedirect: bool) =
+    use cert = certificate ()
+    use other = new Server((fun _ stream -> xml stream personSchema), cert)
+    let serve =
+        if viaRedirect then wsdlWithSchemaRedirect other.Uri
+        else fun _ stream -> xml stream (description.Replace("types.xsd", other.Uri.AbsoluteUri))
+    use server = new Server(serve, cert)
+    use http = trusting cert
+    let origins = other.Uri.GetLeftPart(UriPartial.Authority)
+    let error = Assert.Throws<HttpRequestException>(fun () ->
+        Schema.ProducerDescription.Load(http, server.Uri, options origins) |> ignore)
+    Assert.Contains("TLS certificate", error.Message)
+    Assert.Equal((if viaRedirect then 2 else 1), server.Requests.Length)
+    Assert.Empty(other.Requests)
 
 [<Fact>]
 let ``An HTTPS download refuses a downgrade before contacting the HTTP server`` () =
@@ -524,19 +726,18 @@ let ``An HTTPS download refuses a downgrade before contacting the HTTP server`` 
         match request.Path with
         | "/xroad" -> xml stream clients
         | "/service.wsdl" -> xml stream (description.Replace("types.xsd", forbidden.Uri.AbsoluteUri))
+        | "/redirect.wsdl" -> xml stream description
         | _ -> redirect stream forbidden.Uri.AbsoluteUri), cert)
-    // Trust just the fixture certificate on this test client. Leave platform trust unchanged.
-    let handler = new HttpClientHandler()
-    handler.ServerCertificateCustomValidationCallback <- fun _ actual _ errors ->
-        errors = SslPolicyErrors.RemoteCertificateChainErrors && cert.Equals(actual)
-    use http = new Http.Client(handler = handler)
+    use http = trusting cert
     let _, doc = http.LoadDocument "XML" server.Uri
     Assert.Equal("clientList", doc.Root.Name.LocalName)
     let error = Assert.Throws<InvalidOperationException>(fun () -> http.ListClients server.Uri "EE" false |> ignore)
     Assert.Contains("downgrade", error.Message)
-    let schemaError = Assert.Throws<InvalidOperationException>(fun () ->
-        Schema.ProducerDescription.Load(http, Uri(server.Uri, "service.wsdl"), "en", []) |> ignore)
-    Assert.Contains("downgrade", schemaError.Message)
+    let origins = forbidden.Uri.GetLeftPart(UriPartial.Authority)
+    for path in ["service.wsdl"; "redirect.wsdl"] do
+        let schemaError = Assert.Throws<InvalidOperationException>(fun () ->
+            Schema.ProducerDescription.Load(http, Uri(server.Uri, path), options origins) |> ignore)
+        Assert.Contains("downgrade", schemaError.Message)
     Assert.Empty(forbidden.Requests)
 
 [<Fact>]
@@ -627,6 +828,40 @@ let ``SchemaBaseUri locates an XML schema beside a local copy of the getWsdl att
         let root, _ = replyWithWsdl input (generateUsingMetaService provider baseUri)
         assertPerson root)
 
+[<Theory>]
+[<InlineData("#0")>]
+[<InlineData("?revision=2")>]
+let ``A relative fragment or query in a getWsdl attachment uses the file specified by SchemaBaseUri`` (location: string) =
+    withPersonSchema (fun provider path ->
+        let generate = generateUsingMetaService provider (Uri(path).AbsoluteUri)
+        let root, _ = replyWithWsdl (description.Replace("types.xsd", location)) generate
+        assertPerson root)
+
+[<Fact>]
+let ``A local SchemaBaseUri cannot authorize an absolute file in a getWsdl attachment`` () =
+    withPersonSchema (fun provider path ->
+        let baseUri = Uri(Uri(path), "service.wsdl").AbsoluteUri
+        let generate = generateUsingMetaService provider baseUri
+        for location in [Uri(path).AbsoluteUri; path] do
+            let input = description.Replace("types.xsd", location)
+            let error = Assert.Throws<InvalidOperationException>(fun () ->
+                replyWithWsdl input generate |> ignore)
+            Assert.Contains("getWsdl", error.Message)
+            Assert.Contains("xs:import", error.Message)
+            Assert.Contains("local file", error.Message)
+            Assert.DoesNotContain(path, error.ToString()))
+
+[<Theory>]
+[<InlineData("file:/schemas/types.xsd")>]
+[<InlineData("D|/schemas/types.xsd")>]
+[<InlineData(@"D|\schemas\types.xsd")>]
+let ``A Windows SchemaBaseUri cannot authorize a drive-rooted file reference`` (location: string) =
+    use provider = new XRoadServiceProvider(config())
+    let generate = generateUsingMetaService provider "file:///C:/project/service.wsdl"
+    let input = description.Replace("types.xsd", location)
+    let error = Assert.Throws<InvalidOperationException>(fun () -> replyWithWsdl input generate |> ignore)
+    Assert.Contains("cannot select a local file", error.Message)
+
 [<Fact>]
 let ``SchemaBaseUri cannot authorize a different server for a getWsdl attachment`` () =
     use forbidden = new Server(fun _ stream -> xml stream personSchema)
@@ -643,7 +878,7 @@ let ``A getWsdl attachment retrieved over HTTPS cannot import an HTTP schema`` (
     let document = XDocument.Parse(description.Replace("types.xsd", forbidden.Uri.AbsoluteUri))
     use http = new Http.Client()
     let error = Assert.Throws<InvalidOperationException>(fun () ->
-        Schema.ProducerDescription.Load(http, document, "en", [], securityServerUri = Uri("https://server.test/xroad")) |> ignore)
+        Schema.ProducerDescription.Load(http, document, options "", securityServerUri = Uri("https://server.test/xroad")) |> ignore)
     Assert.Contains("downgrade", error.Message)
     Assert.Contains("getWsdl", error.Message)
     Assert.Contains("import", error.Message)
@@ -651,12 +886,28 @@ let ``A getWsdl attachment retrieved over HTTPS cannot import an HTTP schema`` (
     Assert.Empty(forbidden.Requests)
 
 [<Fact>]
-let ``An oversized service description fails before the editor buffers its contents`` () =
-    use server = new Server(fun _ stream ->
-        write stream "HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\nConnection: close\r\n\r\n")
-    let error = descriptionError server.Uri
-    Assert.Contains("WSDL", error.Message)
-    Assert.Contains("size limit", error.Message)
+let ``A local SchemaBaseUri cannot hide an HTTPS downgrade from a getWsdl attachment`` () =
+    use forbidden = new Server(fun _ stream -> xml stream personSchema)
+    let origins = forbidden.Uri.GetLeftPart(UriPartial.Authority)
+    use http = new Http.Client()
+    withPersonSchema (fun _ path ->
+        File.WriteAllText(path, schemaIncluding forbidden.Uri.AbsoluteUri)
+        let wsdl = XDocument.Parse(description.Replace("types.xsd", Path.GetFileName(path)))
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            Schema.ProducerDescription.Load(http, wsdl, options origins, securityServerUri = Uri("https://server.test/xroad"),
+                                            schemaBaseUri = Uri(path)) |> ignore)
+        Assert.Contains("downgrade", error.Message)
+        Assert.Contains("xs:include", error.Message))
+    Assert.Empty(forbidden.Requests)
+
+[<Fact>]
+let ``Base64 overhead does not prevent generation from a large getWsdl attachment`` () =
+    // The WSDL fits in 25 MiB, but its multipart response exceeds 32 MiB.
+    let wsdl = $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
+        <types>{personSchema}</types></definitions>"""
+    use provider = new XRoadServiceProvider(config())
+    let root, _ = replyWithWsdl (wsdl.PadRight(25 * 1024 * 1024)) (generateUsingMetaService provider "")
+    assertPerson root
 
 [<Fact>]
 let ``The download timeout covers a stalled response body and releases the connection`` () =
@@ -761,13 +1012,20 @@ let ``Providers reject credentials before contacting a security server, WSDL or 
     root |> nested "Producers" |> literal "<Note>" |> checkDiagnostic "listClients" "credentials"
     root |> nested "CentralServices" |> literal "<Note>" |> checkDiagnostic "listCentralServices" "credentials"
     documentDiagnostic address |> checkDiagnostic "WSDL" "credentials"
+    use services = new XRoadServiceProvider(config())
+    let metaError = Assert.Throws<InvalidOperationException>(fun () ->
+        generateUsingMetaService services "" address |> ignore)
+    checkDiagnostic "getWsdl" "credentials" (metaError.ToString())
     for location in [address.AbsoluteUri; $"//{address.UserInfo}@{address.Authority}/types.xsd"] do
         use wsdl = new Server(fun _ stream -> xml stream (description.Replace("types.xsd", location)))
-        documentDiagnostic wsdl.Uri |> checkDiagnostic "XML schema" "credentials"
+        let allowed = forbidden.Uri.GetLeftPart(UriPartial.Authority)
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            generateFromLocationWithOrigins services allowed wsdl.Uri.AbsoluteUri |> ignore)
+        checkDiagnostic "XML schema" "credentials" (error.ToString())
     Assert.Empty(forbidden.Requests)
 
 let providerDownloads =
-    TheoryData<string>("listClients", "listCentralServices", "listMethods", "WSDL", "XML schema")
+    TheoryData<string>("listClients", "listCentralServices", "listMethods", "getWsdl", "WSDL", "XML schema")
 
 let private checkDownloadFailure operation (reason: string) reply =
     let path = "/private-session/xroad?token=private-token"
@@ -786,6 +1044,12 @@ let private checkDownloadFailure operation (reason: string) reply =
         | "listMethods" ->
             let services root = root |> nested "Producers" |> nested "GOV" |> nested "Agency (456)" |> nested "Services"
             withDocument (fun request -> request.Method = "GET") clients, discover services
+        | "getWsdl" ->
+            direct, fun address ->
+                use provider = new XRoadServiceProvider(config())
+                let error = Assert.ThrowsAny<Exception>(fun () -> generateUsingMetaService provider "" address |> ignore)
+                assertRedacted (error.ToString())
+                error.Message
         | "WSDL" -> direct, documentDiagnostic
         | "XML schema" ->
             let wsdl = description.Replace("types.xsd", "types.xsd?token=private-token")
@@ -797,6 +1061,21 @@ let private checkDownloadFailure operation (reason: string) reply =
     Assert.Contains("/private-session/", request.Path)
     Assert.Contains("=private-token", request.Path)
     checkDiagnostic operation reason diagnostic
+
+[<Theory>]
+[<InlineData("")>]
+[<InlineData("<s:Body/>")>]
+let ``A getWsdl response with an empty SOAP envelope or body stops generation`` (body: string) =
+    let response = $"""<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">{body}</s:Envelope>"""
+    let pending = Task.Run(fun () ->
+        checkDownloadFailure "getWsdl" "Invalid getWsdl SOAP response" (fun stream -> xml stream response))
+    Assert.True(pending.Wait(5000), "The SOAP reader did not stop at the end of the document.")
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``An oversized XML response fails before the editor buffers its contents`` operation =
+    checkDownloadFailure operation "size limit" (fun stream ->
+        write stream "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 2147483648\r\nConnection: close\r\n\r\n")
 
 [<Theory>]
 [<MemberData(nameof providerDownloads)>]
@@ -880,6 +1159,45 @@ let sensitiveReferences =
         "types.xsd?token=private-token",
         "https://external.test/schema?token=private-token",
         "https://external.test/schema;jsessionid=private-session")
+
+[<Theory>]
+[<MemberData(nameof sensitiveReferences)>]
+[<InlineData("")>]
+[<InlineData("  ")>]
+[<InlineData("*.example.org")>]
+[<InlineData("ftp://example.org")>]
+[<InlineData("https://*.example.org")>]
+[<InlineData("https://-invalid.example.org")>]
+[<InlineData("https://schemas-.example.org")>]
+[<InlineData("https://bad_label.example.org")>]
+[<InlineData("https://sche\u202Emas.example.org")>]
+[<InlineData("https://sche\u200Bmas.example.org")>]
+[<InlineData("https://sche\u00ADmas.example.org")>]
+[<InlineData("https://sche\u034Fmas.example.org")>]
+[<InlineData("https://sche\uFE0Fmas.example.org")>]
+[<InlineData("https://\u00B5.example")>]
+[<InlineData("http://loopback:8080")>]
+[<InlineData("http://127.1")>]
+[<InlineData("https://[::1%]")>]
+[<InlineData("https://[::1/64]")>]
+[<InlineData("https://example.org/")>]
+[<InlineData("https://example.org:")>]
+[<InlineData("https://example.org:0")>]
+[<InlineData("https://example.org:65536")>]
+[<InlineData("https://example.org/private-path/..")>]
+[<InlineData("https://example.org?private-token")>]
+[<InlineData("https://example.org#private-fragment")>]
+[<InlineData("https://private-user@example.org")>]
+[<InlineData("https://@example.org")>]
+let ``A malformed AllowedSchemaOrigins entry stops generation before any download`` (entry: string) =
+    use forbidden = new Server(fun _ stream -> xml stream description)
+    use provider = new XRoadServiceProvider(config())
+    let origins = $"https://schemas.example.org:443, {entry}"
+    let error = Assert.Throws<InvalidOperationException>(fun () ->
+        generateFromLocationWithOrigins provider origins forbidden.Uri.AbsoluteUri |> ignore)
+    Assert.Empty(forbidden.Requests)
+    checkDiagnostic "AllowedSchemaOrigins" "entry 2" (error.ToString())
+    Assert.Contains("https://", error.Message)
 
 [<Fact>]
 let ``An invalid nested schema URL reports the reference without exposing the request path`` () =

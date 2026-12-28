@@ -2,7 +2,7 @@ namespace Contracts
 
 open FSharp.Data.XRoad
 
-type Local = GenerateTypesUsingServiceDescription<"Person.wsdl">
+type Local = GenerateTypesUsingServiceDescription<"Person.wsdl", AllowedSchemaOrigins = "">
 
 type Inline = GenerateTypesFromString<"""
 <definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">

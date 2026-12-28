@@ -375,7 +375,7 @@ module internal Extensions =
             name.Equals(this.LocalName) && ns.Equals(this.NamespaceURI)
 
         member this.MoveToElement(depth, name, ns) =
-            while this.Depth < depth do this.Read() |> ignore
+            while this.Depth < depth && this.Read() do ()
             let isElement () = this.Depth = depth && this.NodeType = XmlNodeType.Element && (name |> isNull || (this.LocalName = name && this.NamespaceURI = ns))
             let rec findElement () =
                 if isElement() then true
@@ -411,6 +411,8 @@ module internal MultipartMessage =
             if mediaType.Equals("multipart/related", StringComparison.OrdinalIgnoreCase) then
                 boundary |> Option.map (fun value -> value, start |> Option.map _.Trim('<', '>'))
             else None
+
+    let isMultipartRelated contentType = multipartInfo contentType |> Option.isSome
 
     let private decode (headers: Map<string, string>) (body: byte[]) offset count =
         match headers |> Map.tryFind "content-transfer-encoding" |> Option.map _.ToLowerInvariant() with

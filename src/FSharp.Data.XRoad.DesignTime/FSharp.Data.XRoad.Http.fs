@@ -13,6 +13,79 @@ open System.Xml.Linq
 let origin (uri: Uri) =
     uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)
 
+type Origin = private Origin of scheme: string * host: string * port: int
+
+let isHttp (uri: Uri) = uri.Scheme = "http" || uri.Scheme = "https"
+
+// Uri rewrites some hostnames (e.g. loopback to localhost) and IDN conversion
+// drops some characters. Require the original host to match the wire address.
+let hasExactHost (uri: Uri) =
+    let text = uri.OriginalString.Trim()
+    let prefix = uri.Scheme + "://"
+    if not (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) then false
+    else
+        let authority = text.Substring(prefix.Length).Split([| '/'; '\\'; '?'; '#' |], 2)[0]
+        let address = authority.Substring(authority.LastIndexOf('@') + 1)
+        let host = address.Split(':')[0]
+        let invalidCharacter c =
+            Char.IsControl(c) || Char.IsWhiteSpace(c) || Char.GetUnicodeCategory(c) = Globalization.UnicodeCategory.Format
+        match uri.HostNameType with
+        | _ when address |> Seq.exists invalidCharacter -> false
+        | UriHostNameType.IPv6 ->
+            // .NET Framework can discard a prefix such as /64 inside the brackets.
+            // The unmodified authority must contain the complete, unscoped literal.
+            let close = address.IndexOf(']')
+            close > 1 && address[0] = '[' && not (address.Contains("%"))
+            && (close = address.Length - 1 || address[close + 1] = ':')
+            && (Net.IPAddress.TryParse(address.Substring(1, close - 1)) |> fst)
+        | UriHostNameType.IPv4 -> host = uri.Host
+        | UriHostNameType.Dns ->
+            try
+                let idn = Globalization.IdnMapping(UseStd3AsciiRules = true)
+                let ascii = idn.GetAscii(host)
+                // Each DNS label can independently use Unicode or Punycode.
+                // Compare exact lower-case forms. Upper-case folding would equate µ with μ.
+                let labels = host.Normalize().ToLowerInvariant().Split('.')
+                let encoded = ascii.ToLowerInvariant().Split('.')
+                let matches (label: string) (wire: string) =
+                    if wire.StartsWith("xn--", StringComparison.Ordinal) then
+                        let unicode = idn.GetUnicode(wire)
+                        label = wire || label = unicode.ToLowerInvariant()
+                    else label = wire
+                ascii.Equals(uri.IdnHost, StringComparison.OrdinalIgnoreCase)
+                && labels.Length = encoded.Length
+                && Array.forall2 matches labels encoded
+            with
+            | :? ArgumentException | :? UriFormatException -> false
+        | _ -> false
+
+let private originKey (uri: Uri) =
+    if isHttp uri && not (hasExactHost uri) then
+        invalidOp "Invalid HTTP host. Specify the exact DNS name or IP address without aliases or hidden characters."
+    Origin(uri.Scheme, uri.IdnHost, uri.Port)
+
+type private DownloadPolicy = { Server: Origin option; Additional: Set<Origin> }
+
+let private serverOnly uri = { Server = Some (originKey uri); Additional = Set.empty }
+
+let parseSchemaOrigins (value: string) =
+    let parse index (entry: string) =
+        let entry = entry.Trim()
+        let invalid () =
+            invalidOp $"Invalid AllowedSchemaOrigins entry {index + 1}. Specify an HTTP or HTTPS origin such as https://schemas.example.org:8443 without credentials, path, query or fragment."
+        match Uri.TryCreate(entry, UriKind.Absolute) with
+        | true, uri when isHttp uri && uri.IsWellFormedOriginalString() ->
+            // Uri normalizes paths like /a/.. and accepts an empty port or user info.
+            let authority = entry.Substring(uri.Scheme.Length + 3)
+            if authority.IndexOfAny([| '/'; '\\'; '@'; '?'; '#'; '%' |]) >= 0
+               || authority.EndsWith(":", StringComparison.Ordinal) || uri.Port = 0 then
+                invalid ()
+            try originKey uri
+            with :? InvalidOperationException -> invalid ()
+        | _ -> invalid ()
+    if String.IsNullOrEmpty(value) then Set.empty
+    else value.Split(',') |> Array.mapi parse |> Set.ofArray
+
 let isImplicitFileUri (uri: Uri) =
     uri.IsFile && not (uri.OriginalString.TrimStart().StartsWith("file:", StringComparison.OrdinalIgnoreCase))
 
@@ -39,8 +112,6 @@ let private redirectTarget (uri: Uri) (location: Uri) =
         checkDowngrade "redirect" uri target
         if target.UserInfo <> "" then
             invalidOp $"Refused a redirect to {origin target} because the address contains credentials."
-        if origin uri <> origin target then
-            invalidOp $"Refused a redirect to {origin target} outside the original origin."
         target
 
 let private loadXml (stream: Stream) =
@@ -49,21 +120,28 @@ let private loadXml (stream: Stream) =
     use reader = XmlReader.Create(stream, settings)
     XDocument.Load(reader, LoadOptions.SetLineInfo)
 
-let private loadEnvelope (headers: Headers.HttpContentHeaders) (buffer: MemoryStream) =
-    let contentType =
-        match headers.TryGetValues("Content-Type") with
-        | true, values -> Seq.head values
-        | _ -> ""
+let private loadEnvelope contentType body =
     let envelope =
-        try MultipartMessage.read contentType (buffer.ToArray()) |> fst
+        try MultipartMessage.read contentType body |> fst
         with
         | Failure _ | :? FormatException -> invalidOp "Invalid multipart response."
     use content = new MemoryStream(envelope, false)
     loadXml content
 
-let private readResponse (response: HttpResponseMessage) (token: CancellationToken) parse =
+type private Request =
+    | Get
+    | ListMethods of byte[]
+    | GetWsdl of body: byte[] * parse: (string -> byte[] -> XDocument)
+
+let private readResponse (response: HttpResponseMessage) (token: CancellationToken) acceptsWsdlAttachment parse =
+    // Read the raw value because legacy multipart responses can have unquoted MIME parameters.
+    let contentType =
+        match response.Content.Headers.TryGetValues("Content-Type") with
+        | true, values -> Seq.head values
+        | _ -> ""
+    let isAttachment = acceptsWsdlAttachment && MultipartMessage.isMultipartRelated contentType
     let checkSize size =
-        if size > 32L * 1024L * 1024L then invalidOp "The response exceeds the 32 MiB size limit."
+        if not isAttachment && size > 32L * 1024L * 1024L then invalidOp "The response exceeds the 32 MiB size limit."
     checkSize (response.Content.Headers.ContentLength.GetValueOrDefault())
     // On .NET Framework a pending stream read may ignore cancellation until the response is closed.
     use registration = token.Register(fun () -> response.Dispose())
@@ -80,33 +158,34 @@ let private readResponse (response: HttpResponseMessage) (token: CancellationTok
     copy ()
     token.ThrowIfCancellationRequested()
     buffer.Position <- 0L
-    parse response.Content.Headers buffer
+    parse contentType buffer
 
-type private Request = Get | SoapPost of byte[]
 type private Response = Redirect of Uri | Document of XDocument
 
 let private send (client: HttpClient) (token: CancellationToken) requestKind (uri: Uri) =
     use request = new HttpRequestMessage(RequestUri = uri)
-    let parse =
+    let post bytes parse =
+        request.Method <- HttpMethod.Post
+        request.Headers.Add("Accept", "application/xml, text/xml, multipart/related, */*;q=0.1")
+        request.Headers.Add("SOAPAction", "")
+        request.Content <- new ByteArrayContent(bytes)
+        request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("text/xml; charset=UTF-8")
+        fun contentType (buffer: MemoryStream) -> parse contentType (buffer.ToArray())
+    let parse, acceptsWsdlAttachment =
         match requestKind with
         | Get ->
             request.Method <- HttpMethod.Get
             request.Headers.Add("Accept", "application/xml, text/xml, application/wsdl+xml, */*;q=0.1")
-            fun _ buffer -> loadXml buffer
-        | SoapPost bytes ->
-            request.Method <- HttpMethod.Post
-            request.Headers.Add("Accept", "application/xml, text/xml, multipart/related, */*;q=0.1")
-            request.Headers.Add("SOAPAction", "")
-            request.Content <- new ByteArrayContent(bytes)
-            request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("text/xml; charset=UTF-8")
-            loadEnvelope
+            (fun _ buffer -> loadXml buffer), false
+        | ListMethods bytes -> post bytes loadEnvelope, false
+        | GetWsdl (bytes, parse) -> post bytes parse, true
 
     use response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult()
     match int response.StatusCode with
-    // Only 307 and 308 preserve the method and SOAP body of a listMethods POST.
+    // Only 307 and 308 preserve the method and SOAP body of a meta service POST.
     | 301 | 302 | 303 when request.Method = HttpMethod.Get -> Redirect (redirectTarget uri response.Headers.Location)
     | 307 | 308 -> Redirect (redirectTarget uri response.Headers.Location)
-    | _ when response.IsSuccessStatusCode -> Document (readResponse response token parse)
+    | _ when response.IsSuccessStatusCode -> Document (readResponse response token acceptsWsdlAttachment parse)
     | status -> invalidOp $"HTTP {status}."
 
 let private buildListMethodsRequest (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
@@ -221,49 +300,59 @@ let private parseMethods (doc: XDocument) =
     )
     |> Seq.toList
 
-/// One client per provider. A single deadline covers all redirects and the response body.
+/// A single deadline covers all redirects and the response body.
 type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
     let timeout = defaultArg timeout (TimeSpan.FromSeconds(10.))
     let lifetime = new CancellationTokenSource()
-    let client =
-        let handler = handler |> Option.defaultWith (fun () -> new HttpClientHandler())
+    let makeClient (handler: HttpClientHandler) =
         handler.AllowAutoRedirect <- false
         handler.UseCookies <- false
         // The linked deadline below covers every hop and the body, even after headers arrive.
         new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+    let client = makeClient (handler |> Option.defaultWith (fun () -> new HttpClientHandler()))
+    // Additional origins never inherit the server handler's credentials or certificate exceptions.
+    let additionalClient = makeClient (new HttpClientHandler())
     let maxCachedLists = 8
     let producers = Dictionary<string, XRoadMemberClass list>()
     let centralServices = Dictionary<string, string list>()
 
     let uncached _ load = load ()
 
-    let download (operation: string) (uri: Uri) request getOrLoad =
-        if uri.Scheme <> "http" && uri.Scheme <> "https" then
+    let download (operation: string) (uri: Uri) request getOrLoad policy =
+        if not (isHttp uri) then
             invalidOp $"{operation} requires an HTTP or HTTPS address."
-        let context = $"{operation} at {origin uri}"
-        if uri.UserInfo <> "" then invalidOp $"{context}: credentials in the address are not supported."
+        let mutable current = uri
+        let context () = $"{operation} at {origin current}"
+        if uri.UserInfo <> "" then invalidOp $"{context ()}: credentials in the address are not supported."
         use deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, CancellationToken.None)
         deadline.CancelAfter(timeout)
         let visited = HashSet<Uri>()
         let rec follow remaining target =
+            let key = originKey target
+            let transport =
+                if policy.Server = Some key then client
+                elif policy.Additional.Contains(key) then additionalClient
+                elif visited.Count = 0 then invalidOp "To permit this origin, add it to AllowedSchemaOrigins."
+                else invalidOp $"Refused a redirect to {origin target} outside the permitted origins."
             getOrLoad target (fun () ->
                 if not (visited.Add(target)) then invalidOp "Detected a redirect cycle."
-                match send client deadline.Token request target with
+                current <- target
+                match send transport deadline.Token request target with
                 | Redirect _ when remaining = 0 -> invalidOp "Too many redirects."
                 | Redirect next -> follow (remaining - 1) next
                 | Document document -> target, document)
         try follow 5 uri
         with
-        | _ when lifetime.IsCancellationRequested -> raise (OperationCanceledException($"{context}: download cancelled."))
-        | _ when deadline.IsCancellationRequested -> raise (TimeoutException($"{context}: download timed out."))
+        | _ when lifetime.IsCancellationRequested -> raise (OperationCanceledException($"{context ()}: download cancelled."))
+        | _ when deadline.IsCancellationRequested -> raise (TimeoutException($"{context ()}: download timed out."))
         | :? HttpRequestException | :? IOException ->
-            let hint = if uri.Scheme = "https" then " Check the server's TLS certificate and connectivity." else ""
-            raise (HttpRequestException($"{context}: request failed.{hint}"))
-        | :? XmlException as e -> invalidOp $"{context}: invalid XML at line {e.LineNumber}, column {e.LinePosition}."
-        | :? InvalidOperationException as e -> invalidOp $"{context}: {e.Message}"
+            let hint = if current.Scheme = "https" then " Check the server's TLS certificate and connectivity." else ""
+            raise (HttpRequestException($"{context ()}: request failed.{hint}"))
+        | :? XmlException as e -> invalidOp $"{context ()}: invalid XML at line {e.LineNumber}, column {e.LinePosition}."
+        | :? InvalidOperationException as e -> invalidOp $"{context ()}: {e.Message}"
 
-    let discover operation uri request parse =
-        let _, doc = download operation uri request uncached
+    let discover policy operation uri request parse =
+        let _, doc = download operation uri request uncached policy
         if doc.Root.Name = XName.Get("Envelope", XmlNamespace.SoapEnv) then
             let soapBody = required doc.Root XmlNamespace.SoapEnv "Body"
             if not (isNull (soapBody.Element(XName.Get("Fault", XmlNamespace.SoapEnv)))) then
@@ -271,12 +360,13 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
         parse doc
 
     let getList (cache: Dictionary<string, 'a>) operation (uri: Uri) (instance: string) refresh parse =
+        let policy = serverOnly uri
         let address = Uri(uri, $"{operation}?xRoadInstance={Uri.EscapeDataString(instance)}")
         let key = address.AbsoluteUri
         match lock cache (fun () -> cache.TryGetValue(key)) with
         | true, result when not refresh -> result
         | _ ->
-            let result = discover operation address Get parse
+            let result = discover policy operation address Get parse
             lock cache (fun () ->
                 // A refresh may have completed while this request was in flight.
                 match cache.TryGetValue(key) with
@@ -288,7 +378,7 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                     cache[key] <- result
                     result)
 
-    let loadDocument getOrLoad name (uri: Uri) =
+    let loadDocument getOrLoad policy name (uri: Uri) =
         if uri.IsFile then
             let path = uri.LocalPath
             if uri.IsUnc || uri.Host <> "" || path.StartsWith("//", StringComparison.Ordinal) || path.StartsWith(@"\\", StringComparison.Ordinal) then
@@ -305,7 +395,7 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                     invalidOp $"{name}: cannot read local file `{diagnosticFileName uri}`. Check its path and permissions."
                 | :? XmlException as e ->
                     invalidOp $"{name}: invalid XML in `{diagnosticFileName uri}` at line {e.LineNumber}, column {e.LinePosition}.")
-        else download name uri Get getOrLoad
+        else download name uri Get getOrLoad policy
 
     member _.ListClients uri instance refresh =
         getList producers "listClients" uri instance refresh parseProducers
@@ -315,12 +405,32 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
 
     member _.ListMethods uri clientId producerId =
         let service = XRoadServiceIdentifier(producerId, "listMethods")
-        discover service.ServiceCode uri (SoapPost (buildListMethodsRequest clientId service)) parseMethods
+        discover (serverOnly uri) service.ServiceCode uri (ListMethods(buildListMethodsRequest clientId service)) parseMethods
 
-    member _.LoadDocument name uri = loadDocument uncached name uri
+    member _.GetWsdl uri clientId serviceId =
+        let request, readParts = MetaServices.Runtime.prepareWsdlCall clientId serviceId
+        let loadWsdl contentType body =
+            let parts =
+                try readParts contentType body
+                with
+                | :? XmlException -> reraise ()
+                // SOAP faults and parsing errors can contain private response data.
+                | _ -> invalidOp "Invalid getWsdl SOAP response."
+            match parts with
+            | [] -> invalidOp "Missing getWsdl attachment."
+            | part :: _ ->
+                use stream = part.OpenStream()
+                loadXml stream
+        download "getWsdl" uri (GetWsdl(request, loadWsdl)) uncached (serverOnly uri) |> snd
+
+    member _.LoadDocument name uri = loadDocument uncached (serverOnly uri) name uri
 
     /// Share a document under every redirect URI for the duration of one generation.
-    member _.CreateDocumentLoader() =
+    member _.CreateDocumentLoader(?source: Uri, ?allowedSchemaOrigins: Set<Origin>) =
+        // Only the original WSDL or security server contributes an implicit origin.
+        let policy =
+            { Server = source |> Option.filter (fun uri -> not uri.IsFile) |> Option.map originKey
+              Additional = defaultArg allowedSchemaOrigins Set.empty }
         let documents = Dictionary<Uri, Uri * XDocument>()
         let getOrLoad uri load =
             match documents.TryGetValue(uri) with
@@ -329,13 +439,17 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 let result = load ()
                 documents[uri] <- result
                 result
-        loadDocument getOrLoad
+        fun name uri ->
+            // A local intermediate schema cannot relax the original HTTPS requirement.
+            source |> Option.iter (fun initial -> checkDowngrade name initial uri)
+            loadDocument getOrLoad policy name uri
 
     interface IDisposable with
         member _.Dispose() =
             if not lifetime.IsCancellationRequested then
                 lifetime.Cancel()
                 client.Dispose()
+                additionalClient.Dispose()
                 lifetime.Dispose()
                 lock producers producers.Clear
                 lock centralServices centralServices.Clear

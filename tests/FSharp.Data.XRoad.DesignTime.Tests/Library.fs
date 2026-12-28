@@ -76,10 +76,11 @@ let ``An included XML schema with a numeric URI fragment is distinct from an inl
 let private generateTypesFiltered filter serviceId =
     Assert.SkipWhen(System.String.IsNullOrWhiteSpace Common.host, "Set Host in appsettings.user.json to run the X-Road integration tests.")
     let clientId = "SUBSYSTEM:ee-dev/GOV/70000310/kir-arendus" |> XRoadMemberIdentifier.Parse
-    use stream = openWsdlStream Common.host clientId serviceId
-    let document = XDocument.Load(stream)
     use http = new Http.Client()
-    let schema = ProducerDescription.Load(http, document, "en", filter, securityServerUri = Uri(Common.host))
+    let server = Uri(Common.host)
+    let document = http.GetWsdl server clientId serviceId
+    let options = { LanguageCode = "en"; OperationFilter = filter; AllowedSchemaOrigins = Set.empty }
+    let schema = ProducerDescription.Load(http, document, options, securityServerUri = server)
     let asm = ProvidedAssembly()
     let serviceTy = ProvidedTypeDefinition(asm, "FSharp.Data.XRoad", "GenerateTypesUsingMetaService", Some typeof<obj>, isErased=false)
     serviceTy.AddMembers(Builder.buildServiceTypeMembers schema)
