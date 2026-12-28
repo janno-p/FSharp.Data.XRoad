@@ -29,7 +29,7 @@ let private options origins : Schema.GenerationOptions =
 
 let private config () =
     let references =
-        [| typeof<obj>; typeof<Uri>; typeof<unit>; typeof<XRoadMemberIdentifier> |]
+        [| typeof<obj>; typeof<Uri>; typeof<HttpClient>; typeof<unit>; typeof<XRoadMemberIdentifier> |]
         |> Array.map _.Assembly.Location
         |> Array.distinct
     TypeProviderConfig((fun _ -> true), ReferencedAssemblies = references)
@@ -41,10 +41,11 @@ let private apply (provider: ITypeProvider) name arguments =
 let private instance provider (uri: Uri) =
     apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
 
-let private generateUsingMetaServiceWithOrigins provider (origins: string) (schemaBaseUri: string) (uri: Uri) =
+let private generateForService provider (service: string) (origins: string) (schemaBaseUri: string) (uri: Uri) =
     apply provider "GenerateTypesUsingMetaService"
-        [| uri.AbsoluteUri; client.ToString(); "SERVICE:EE/GOV/456/registry/lookup/v1"; "en"; ""; schemaBaseUri; origins |]
+        [| uri.AbsoluteUri; client.ToString(); service; "en"; ""; schemaBaseUri; origins |]
 
+let private generateUsingMetaServiceWithOrigins provider = generateForService provider "SERVICE:EE/GOV/456/registry/lookup/v1"
 let private generateUsingMetaService provider = generateUsingMetaServiceWithOrigins provider ""
 
 let private generateFromLocationWithOrigins provider (origins: string) (source: string) =
@@ -90,6 +91,21 @@ let private methods = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/en
     </x:service></x:listMethodsResponse></s:Body>
 </s:Envelope>"""
 
+let private checkGetWsdlAsync (provider: XRoadInstanceProvider) (service: Type) =
+    let calls =
+        service.GetMethods(BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly)
+        |> Array.filter (fun m -> m.Name = "GetWsdlAsync")
+        |> Array.sortBy (fun m -> m.GetParameters().Length)
+    let runtimeType = provider.TargetContext.ConvertTargetTypeToSource
+    Assert.Equal(2, calls.Length)
+    for call, expected in Array.zip calls [| [typeof<HttpClient>]; [typeof<HttpClient>; typeof<Uri>] |] do
+        Assert.Equal(typeof<Task<string>>, runtimeType call.ReturnType)
+        let parameters = call.GetParameters()
+        Assert.Equal<Type>(expected @ [typeof<CancellationToken>], parameters |> Array.map (fun p -> runtimeType p.ParameterType))
+        Assert.True((Array.last parameters).IsOptional)
+        let arguments = parameters |> Array.map (fun p -> Quotations.Expr.Var(Quotations.Var(p.Name, p.ParameterType)))
+        (provider :> ITypeProvider).GetInvokerExpression(call, arguments) |> ignore
+
 [<Fact>]
 let ``Discovery queries only the selected producer when its services are explored`` () =
     use server = new Server(fun request stream ->
@@ -115,6 +131,7 @@ let ``Discovery queries only the selected producer when its services are explore
 
     let service = services |> nested "lookup/v1"
     Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", service |> literal "IdentifierString")
+    checkGetWsdlAsync provider service
     Assert.Equal(2, server.Requests.Length)
     let post = server.Requests[1]
     Assert.Contains("SOAPAction:", post.Headers |> List.map _.Trim(), StringComparer.OrdinalIgnoreCase)
@@ -1166,6 +1183,91 @@ let private checkDownloadFailure operation (reason: string) reply =
     Assert.Contains("/private-session/", request.Path)
     Assert.Contains("=private-token", request.Path)
     checkDiagnostic operation reason diagnostic
+
+let serviceIdentifiers = SoapServer.serviceIdentifiers
+
+[<Theory>]
+[<MemberData(nameof serviceIdentifiers)>]
+let ``Generation selects the requested producer and service version`` (value: string, subsystem: string, code: string, version: string) =
+    use provider = new XRoadServiceProvider(config())
+    let _, sent = replyWithWsdl (wsdlWithSchema personSchema) (generateForService provider value "" "")
+    checkWsdlTarget subsystem code version (XElement.Parse(Encoding.UTF8.GetString(sent)))
+
+[<Theory>]
+[<InlineData("getWsdl")>]
+[<InlineData("listMethods")>]
+let ``Malformed MIME fields identify the operation without disclosing header values`` (operation: string) =
+    let valid = [ "Content-ID: <root>"; ""; methods ]
+    let outer = """multipart/related; start="<root> (private-unfinished"; boundary=parts"""
+    checkDownloadFailure operation "Invalid content ID" (fun stream -> respond stream outer (multipartBody [valid]))
+    for id in emptyContentIds do
+        let contentType, body = invalidStartParameter id
+        checkDownloadFailure operation "Invalid content ID" (fun stream -> respond stream contentType body)
+    let multipart = "multipart/related; boundary=parts"
+    let duplicate = "; private-token=a; private-token=b"
+    let check contentType body =
+        checkDownloadFailure operation "Invalid content type" (fun stream -> respond stream contentType body)
+    for header in [ "text/"; "(private-comment)"; multipart + duplicate ] do
+        check header (multipartBody [valid])
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``Provider downloads reject multiple HTTP Content-Type headers`` operation =
+    checkDownloadFailure operation "Invalid content type" (fun stream ->
+        respond stream "text/xml\r\nContent-Type: application/private-type" (Encoding.UTF8.GetBytes("<private-body/>")))
+
+[<Fact>]
+let ``Discovery rejects malformed MIME content types on the SOAP part even with a BOM`` () =
+    for header, prefix in invalidContentTypesWithPrefixes do
+        let body = multipartBody [[ $"Content-Type: {header}"; "Content-ID: <root>"; ""; prefix + methods ]]
+        checkDownloadFailure "listMethods" "Invalid content type" (fun stream -> respond stream "multipart/related; boundary=parts" body)
+
+[<Fact>]
+let ``Discovery rejects duplicate MIME headers on the SOAP part`` () =
+    for fields in duplicatePartHeaders do
+        let body = multipartBody [fields @ [ ""; methods ]]
+        checkDownloadFailure "listMethods" "Duplicate MIME header" (fun stream -> respond stream "multipart/related; boundary=parts" body)
+
+let invalidWsdlHeaders = SoapServer.invalidWsdlHeaders
+
+[<Theory>]
+[<MemberData(nameof invalidWsdlHeaders)>]
+let ``Generation rejects malformed attachment headers even with a BOM`` (_header: string, contentType: string, body: byte[]) =
+    checkDownloadFailure "getWsdl" "Invalid content type" (fun stream -> respond stream contentType body)
+
+[<Fact>]
+let ``Discovery rejects attachments that lack a content ID`` () =
+    let check header reason =
+        let body = multipartBody [[ "Content-ID: <root>"; ""; methods ]; [header; ""; "<private-body/>" ]]
+        checkDownloadFailure "listMethods" reason (fun stream -> respond stream "multipart/related; boundary=parts" body)
+    check "Content-Type: text/xml" "Invalid multipart response"
+    for id in emptyContentIds do check $"Content-ID: {id}" "Invalid content ID"
+
+let encodedWsdlResponses = SoapServer.encodedWsdlResponses
+
+[<Theory>]
+[<MemberData(nameof encodedWsdlResponses)>]
+let ``Generation preserves type names in encoded getWsdl attachments`` (_encoding: string, contentType: string, body: byte[], _expected: string) =
+    use provider = new XRoadServiceProvider(config())
+    let root, _ = reply contentType body (generateUsingMetaService provider "")
+    root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Tõnu" |> ignore
+
+let invalidWsdlEncodings = SoapServer.invalidWsdlEncodings
+
+[<Theory>]
+[<MemberData(nameof invalidWsdlEncodings)>]
+let ``Invalid getWsdl attachment encodings stop generation without disclosing the response`` (_reason: string, contentType: string, body: byte[]) =
+    checkDownloadFailure "getWsdl" "character encoding" (fun stream -> respond stream contentType body)
+
+[<Fact>]
+let ``Invalid bytes in the getWsdl SOAP envelope stop generation`` () =
+    let contentType, body = SoapServer.invalidSoapEncoding
+    checkDownloadFailure "getWsdl" "Invalid getWsdl SOAP response" (fun stream -> respond stream contentType body)
+
+[<Fact>]
+let ``An absent getWsdl attachment stops generation`` () =
+    let contentType, body = SoapServer.missingWsdl
+    checkDownloadFailure "getWsdl" "Missing getWsdl attachment" (fun stream -> respond stream contentType body)
 
 let malformedWsdlResponses = SoapServer.malformedWsdlResponses
 

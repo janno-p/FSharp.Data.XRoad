@@ -6,8 +6,10 @@ open FSharp.Data.XRoad.Extensions
 open System
 open System.IO
 open System.Net
+open System.Net.Http
 open System.Net.Security
 open System.Reflection
+open System.Threading
 open System.Xml
 open System.Xml.XPath
 
@@ -21,8 +23,9 @@ type internal XRoadFault(faultCode: string, faultString) =
     member val FaultString = faultString with get
 
 module internal SoapMessage =
-    let private checkXRoadFault (stream: Stream) =
-        use reader = XmlReader.Create(stream)
+    let private checkXRoadFault envelope =
+        use content = new StringReader(envelope)
+        use reader = XmlReader.Create(content)
         let doc = XPathDocument(reader)
         let nav = doc.CreateNavigator()
         match nav.SelectSingleNode(FAULT_PATH) with
@@ -33,11 +36,10 @@ module internal SoapMessage =
             let nodeToString = Option.ofObj >> Option.map (fun x -> (x: XPathNavigator).InnerXml) >> Option.defaultValue ""
             raise (XRoadFault(faultCode |> nodeToString, faultString |> nodeToString))
 
-    let deserialize (methodMap: MethodMap) defaultOffset contentType body =
-        let envelope, attachments = MultipartMessage.read contentType body
-        use content = new MemoryStream(envelope, false)
-        content |> checkXRoadFault
-        content.Position <- 0L
+    let deserializeEnvelope (methodMap: MethodMap) defaultOffset root (attachments: BinaryContent list) =
+        let envelope = MimeXml.readText root
+        checkXRoadFault envelope
+        use content = new StringReader(envelope)
         use reader = XmlReader.Create(content)
         if not (reader.MoveToElement(0, "Envelope", XmlNamespace.SoapEnv)) then
             failwith "Soap envelope element was not found in response message."
@@ -51,7 +53,11 @@ module internal SoapMessage =
         // TODO : validate response wrapper element
         match reader.LocalName, reader.NamespaceURI with
         | "Fault", XmlNamespace.SoapEnv -> failwith $"Request resulted an error: %s{reader.ReadInnerXml()}"
-        | _ -> methodMap.Deserializer.Invoke(reader, context), attachments
+        | _ -> methodMap.Deserializer.Invoke(reader, context)
+
+    let deserialize methodMap defaultOffset contentType body =
+        let root, attachments = MultipartMessage.read contentType body
+        deserializeEnvelope methodMap defaultOffset root attachments, attachments
 
     type Request = {
         XRoadHeader: XRoadHeader
@@ -221,7 +227,34 @@ module internal SoapMessage =
           Headers = [ "SOAPAction", ""; if multipart then "MIME-Version", "1.0" ]
           Body = body }
 
-module private WebRequestTransport =
+module internal HttpClientTransport =
+    let contentType (content: HttpContent) =
+        // Legacy multipart responses can have unquoted MIME parameters.
+        match content.Headers.TryGetValues("Content-Type") with
+        | true, values ->
+            match Seq.tryExactlyOne values with
+            | Some value -> value
+            | None -> invalidOp "Invalid content type."
+        | _ -> ""
+
+    let send (client: HttpClient) (destination: Uri) (message: SoapMessage.Request) (cancellationToken: CancellationToken) = task {
+        if isNull client then nullArg "httpClient"
+        let destination = if isNull destination then client.BaseAddress else destination
+        if isNull destination then
+            invalidOp "Supply a destination URI or set HttpClient.BaseAddress."
+        use request = new HttpRequestMessage(HttpMethod.Post, destination)
+        request.Content <- new ByteArrayContent(message.Body)
+        request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse(message.ContentType)
+        for name, value in message.Headers do
+            request.Headers.Add(name, value)
+        use! response = client.SendAsync(request, cancellationToken).ConfigureAwait(false)
+        cancellationToken.ThrowIfCancellationRequested()
+        response.EnsureSuccessStatusCode() |> ignore
+        let! body = response.Content.ReadAsByteArrayAsync().ConfigureAwait(false)
+        return contentType response.Content, body
+    }
+
+module internal WebRequestTransport =
     let private save (headers: WebHeaderCollection) (body: byte[]) (output: Stream) =
         let bytes = headers.ToByteArray()
         output.Write(bytes, 0, bytes.Length)

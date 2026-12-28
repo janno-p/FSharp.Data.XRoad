@@ -117,26 +117,57 @@ let ``can deserialize swaRef content`` () =
         |> unbox<HasSwaRef>
     hsr.Datafile |> should be (sameAs testAttachment)
 
-[<Fact>]
-let ``A referenced attachment remains readable after disposing the HTTP response`` () = task {
-    let bytes = [| 13uy; 10uy; 0uy; 255uy; 13uy; 10uy; 128uy; 0uy; 13uy; 10uy |]
-    let readResponse () = task {
-        use response = new HttpResponseMessage()
-        let parts = new MultipartContent("related", "example-boundary")
-        response.Content <- parts
-        let envelope = """<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
-            <soap:Body><tns:Service1Response xmlns:tns="http://test.x-road.eu/">
-                <Datafile>cid:report@example</Datafile>
-            </tns:Service1Response></soap:Body>
-        </soap:Envelope>"""
-        parts.Add(new StringContent(envelope, Encoding.UTF8, "text/xml"))
-        let report = new ByteArrayContent(bytes)
-        report.Headers.Add("Content-ID", "<report@example>")
-        parts.Add(report)
-        return! deserializeResponse typeof<IServices> "Service1" response.Content
-    }
+let private reportEnvelope = """<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+        <soap:Body><tns:Service1Response xmlns:tns="http://test.x-road.eu/">
+            <Datafile>cid:report@example</Datafile>
+        </tns:Service1Response></soap:Body>
+    </soap:Envelope>"""
 
-    let! result, attachments = readResponse()
+let private readReport (report: HttpContent) = task {
+    use response = new HttpResponseMessage()
+    let parts = new MultipartContent("related", "example-boundary")
+    response.Content <- parts
+    parts.Add(new StringContent(reportEnvelope, Encoding.UTF8, "text/xml"))
+    parts.Add(report)
+    return! deserializeResponse typeof<IServices> "Service1" response.Content
+}
+
+[<Fact>]
+let ``A referenced attachment rejects duplicate MIME headers`` () = task {
+    for fields in SoapServer.duplicatePartHeaders do
+        let body = SoapServer.multipartBody [[ "Content-Type: text/xml"; ""; reportEnvelope ]; fields @ [ ""; "report" ]]
+        use content = new ByteArrayContent(body)
+        content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("multipart/related; boundary=parts")
+        let! error = Assert.ThrowsAsync<System.InvalidOperationException>(fun () -> deserializeResponse typeof<IServices> "Service1" content)
+        Assert.Equal("Duplicate MIME header.", error.Message)
+}
+
+[<Fact>]
+let ``An unnamed part cannot satisfy a reference by content ID`` () = task {
+    let report = new ByteArrayContent([| 0uy |])
+    report.Headers.ContentLocation <- System.Uri("https://example.org/report.bin")
+    let! error = Assert.ThrowsAsync<System.Exception>(fun () -> readReport report)
+    Assert.Contains("Missing attachment Content-ID", error.Message)
+    for id in SoapServer.emptyContentIds do
+        let part = new ByteArrayContent([| 0uy |])
+        part.Headers.TryAddWithoutValidation("Content-ID", id) |> ignore
+        let! invalid = Assert.ThrowsAsync<System.InvalidOperationException>(fun () -> readReport part)
+        Assert.Contains("Invalid content ID", invalid.Message)
+}
+
+[<Theory>]
+[<InlineData("binary", "<report@example>")>]
+[<InlineData("quoted-printable", "<report@example> (report)")>]
+let ``A referenced attachment remains readable after disposing the HTTP response`` (transferEncoding: string, contentId: string) = task {
+    let bytes = [| 13uy; 10uy; 0uy; 255uy; 13uy; 10uy; 128uy; 0uy; 13uy; 10uy |]
+    let encoded =
+        match transferEncoding with
+        | "quoted-printable" -> Encoding.ASCII.GetBytes(" \t\r\n=00=FF\t\r\n=80=00\r\n ")
+        | _ -> bytes
+    let content = new ByteArrayContent(encoded)
+    content.Headers.Add("Content-Transfer-Encoding", transferEncoding)
+    content.Headers.Add("Content-ID", contentId)
+    let! result, attachments = readReport content
     let report = (unbox<HasSwaRef> result).Datafile
     report.ContentID |> shouldEqual "report@example"
     report.GetBytes() |> shouldEqual bytes

@@ -2,13 +2,15 @@ module FSharp.Data.XRoadImplementation
 
 open System
 open System.Collections.Concurrent
+open System.Net.Http
 open System.Reflection
 open System.Security.Cryptography
 open System.Text
+open System.Threading
+open System.Threading.Tasks
 open System.Xml.Linq
 open FSharp.Core.CompilerServices
 open FSharp.Data.XRoad
-open FSharp.Data.XRoad.MetaServices
 open FSharp.Data.XRoad.Schema
 open ProviderImplementation.ProvidedTypes
 
@@ -68,7 +70,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             try discover ()
             with e -> [createNoteField e.Message])
 
-    let createServiceTy securityServerUri (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) =
+    let createServiceTy (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) =
         let versionSuffix = serviceId.ServiceVersion |> strToOption |> Option.map (sprintf "/%s") |> Option.defaultValue ""
         let serviceName = sprintf "%s%s" serviceId.ServiceCode versionSuffix
         let serviceTy = ProvidedTypeDefinition(serviceName, Some typeof<obj>, hideObjectMethods=true)
@@ -76,9 +78,23 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             let c1, c2, c3, c4 = (clientId.XRoadInstance, clientId.MemberClass, clientId.MemberCode, clientId.SubsystemCode)
             let s1, s2, s3, s4, s5, s6 = (serviceId.Owner.XRoadInstance, serviceId.Owner.MemberClass, serviceId.Owner.MemberCode, serviceId.Owner.SubsystemCode, serviceId.ServiceCode, serviceId.ServiceVersion)
 
-            yield ProvidedProperty("Identifier", typeof<XRoadServiceIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadServiceIdentifier(XRoadMemberIdentifier(s1, s2, s3, s4), s5, s6) @@>)) :> MemberInfo
+            let client = <@@ XRoadMemberIdentifier(c1, c2, c3, c4) @@>
+            let service = <@@ XRoadServiceIdentifier(XRoadMemberIdentifier(s1, s2, s3, s4), s5, s6) @@>
+            yield ProvidedProperty("Identifier", typeof<XRoadServiceIdentifier>, isStatic=true, getterCode=(fun _ -> service)) :> MemberInfo
 
-            yield ProvidedMethod("GetWsdl", [], typeof<string>, isStatic=true, invokeCode=(fun _ -> <@@ downloadWsdl securityServerUri (XRoadMemberIdentifier(c1, c2, c3, c4)) (XRoadServiceIdentifier(XRoadMemberIdentifier(s1, s2, s3, s4), s5, s6)) @@>)) :> MemberInfo
+            for withDestination in [false; true] do
+                let parameters = [
+                    ProvidedParameter("httpClient", typeof<HttpClient>)
+                    if withDestination then ProvidedParameter("destination", typeof<Uri>)
+                    ProvidedParameter("cancellationToken", typeof<CancellationToken>, optionalValue = null)
+                ]
+                let invoke = function
+                    | [http; token] ->
+                        <@@ (%%service: XRoadServiceIdentifier).GetWsdlAsync(%%http, %%client, (%%token: CancellationToken)) @@>
+                    | [http; destination; token] ->
+                        <@@ (%%service: XRoadServiceIdentifier).GetWsdlAsync(%%http, %%client, %%destination, %%token) @@>
+                    | _ -> invalidArg "args" "Unexpected GetWsdlAsync arguments."
+                yield ProvidedMethod("GetWsdlAsync", parameters, typeof<Task<string>>, isStatic=true, invokeCode=invoke) :> MemberInfo
 
             yield ProvidedField.Literal("IdentifierString", typeof<string>, serviceId.ToString()) :> MemberInfo
             yield ProvidedField.Literal("ServiceCode", typeof<string>, serviceId.ServiceCode) :> MemberInfo
@@ -95,7 +111,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         servicesTy.AddXmlDoc($"Services defined for {ownerId}.")
         addDiscovery servicesTy (fun () ->
             http.ListMethods (Uri(securityServerUri)) clientId ownerId
-            |> List.map (fun serviceId -> createServiceTy securityServerUri clientId serviceId :> MemberInfo))
+            |> List.map (fun serviceId -> createServiceTy clientId serviceId :> MemberInfo))
         servicesTy
 
     let createXRoadSubsystemType securityServerUri clientId (subsystemId: XRoadMemberIdentifier) =

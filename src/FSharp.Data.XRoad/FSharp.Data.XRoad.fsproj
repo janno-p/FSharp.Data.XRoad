@@ -17,6 +17,7 @@
   <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
 
   <ItemGroup>
+    <Reference Include="System.Net.Http" Condition="'$(TargetFramework)' == 'net472'" />
     <Compile Include="FSharp.Data.XRoad.fs" />
     <Compile Include="FSharp.Data.XRoad.Attributes.fs" />
     <Compile Include="FSharp.Data.XRoad.Choices.fs" />

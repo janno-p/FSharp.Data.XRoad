@@ -114,10 +114,17 @@ let private redirectTarget (uri: Uri) (location: Uri) =
             invalidOp $"Refused a redirect to {origin target} because the address contains credentials."
         target
 
-let private loadXml (stream: Stream) =
+let private xmlSettings () =
     // Keep internal declarations compatible with XDocument.Load, but never resolve external entities.
-    let settings = XmlReaderSettings(XmlResolver = null, DtdProcessing = DtdProcessing.Parse, MaxCharactersFromEntities = 10_000_000L)
-    use reader = XmlReader.Create(stream, settings)
+    XmlReaderSettings(XmlResolver = null, DtdProcessing = DtdProcessing.Parse, MaxCharactersFromEntities = 10_000_000L)
+
+let private loadXml (stream: Stream) =
+    use reader = XmlReader.Create(stream, xmlSettings ())
+    XDocument.Load(reader, LoadOptions.SetLineInfo)
+
+let private loadXmlPart part =
+    use content = new StringReader(MimeXml.readText part)
+    use reader = XmlReader.Create(content, xmlSettings ())
     XDocument.Load(reader, LoadOptions.SetLineInfo)
 
 let private loadEnvelope contentType body =
@@ -125,8 +132,7 @@ let private loadEnvelope contentType body =
         try MultipartMessage.read contentType body |> fst
         with
         | Failure _ | :? FormatException -> invalidOp "Invalid multipart response."
-    use content = new MemoryStream(envelope, false)
-    loadXml content
+    loadXmlPart envelope
 
 type private Request =
     | Get
@@ -134,11 +140,7 @@ type private Request =
     | GetWsdl of body: byte[] * parse: (string -> byte[] -> XDocument)
 
 let private readResponse (response: HttpResponseMessage) (token: CancellationToken) acceptsWsdlAttachment parse =
-    // Read the raw value because legacy multipart responses can have unquoted MIME parameters.
-    let contentType =
-        match response.Content.Headers.TryGetValues("Content-Type") with
-        | true, values -> Seq.head values
-        | _ -> ""
+    let contentType = Protocol.HttpClientTransport.contentType response.Content
     let isAttachment = acceptsWsdlAttachment && MultipartMessage.isMultipartRelated contentType
     let checkSize size =
         if not isAttachment && size > 32L * 1024L * 1024L then invalidOp "The response exceeds the 32 MiB size limit."
@@ -416,12 +418,8 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 | :? XmlException -> reraise ()
                 // SOAP faults and parsing errors can contain private response data.
                 | _ -> invalidOp "Invalid getWsdl SOAP response."
-            match parts with
-            | [] -> invalidOp "Missing getWsdl attachment."
-            | part :: _ ->
-                use stream = part.OpenStream()
-                loadXml stream
-        download "getWsdl" uri (GetWsdl(request, loadWsdl)) uncached (serverOnly uri) |> snd
+            MetaServices.Runtime.wsdlAttachment parts |> loadXmlPart
+        download "getWsdl" uri (GetWsdl(request.Body, loadWsdl)) uncached (serverOnly uri) |> snd
 
     member _.LoadDocument name uri = loadDocument uncached (serverOnly uri) name uri
 

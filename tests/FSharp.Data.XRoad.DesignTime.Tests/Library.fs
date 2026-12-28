@@ -18,18 +18,20 @@ let private registry = XRoadMemberIdentifier("EE", "GOV", "456", "registry")
 let ``The getWsdl attachment is a readable service description after the call completes`` () =
     let description = """<wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:registry"/>"""
     let service = XRoadServiceIdentifier(registry, "lookup", "v1")
-    let openDescription (uri: Uri) = openWsdlStream uri.AbsoluteUri client service
-    let stream, sent = SoapServer.replyWithWsdl description openDescription
-    use attachment = stream
+    let download (uri: Uri) = downloadWsdl uri.AbsoluteUri client service
+    let attachment, sent = SoapServer.replyWithWsdl description download
     let request = XElement.Parse(Encoding.UTF8.GetString(sent))
     let serviceCode = request.Descendants(XName.Get("serviceCode", "http://x-road.eu/xsd/identifiers")) |> Seq.exactlyOne
     Assert.Equal("getWsdl", serviceCode.Value)
-    let document = XDocument.Load(attachment)
+    let document = XDocument.Parse(attachment)
     Assert.Equal(XName.Get("definitions", "http://schemas.xmlsoap.org/wsdl/"), document.Root.Name)
     Assert.Equal("urn:registry", document.Root.Attribute(XName.Get("targetNamespace")).Value)
 
-[<Fact>]
-let ``Service discovery reads the SOAP part identified by the multipart start parameter`` () =
+[<Theory>]
+[<InlineData("<soap>", "<soap>", "text/xml")>]
+[<InlineData("<soap> (SOAP)", "(root) <soap>", "application/xop+xml; type=text/xml; charset=utf-8")>]
+[<InlineData("<soap@[a;b]>", "<soap@[a;b]>", "text/xml")>]
+let ``Service discovery reads the SOAP part identified by the multipart start parameter`` (start: string, root: string, contentType: string) =
     let envelope = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
             xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:id="http://x-road.eu/xsd/identifiers">
         <s:Body><x:listMethodsResponse><x:service>
@@ -40,11 +42,11 @@ let ``Service discovery reads the SOAP part identified by the multipart start pa
     </s:Envelope>"""
     let body = SoapServer.multipartBody [
         [ "Content-ID: <extra>"; ""; "<other/>" ]
-        [ "Content-ID: <soap>"; "Content-Type: text/xml"; ""; envelope ]
+        [ $"Content-ID: {root}"; $"Content-Type: {contentType}"; ""; envelope ]
     ]
     use http = new Http.Client()
     let methods, _ =
-        SoapServer.reply """multipart/related; start="<soap>"; boundary=parts""" body (fun uri ->
+        SoapServer.reply $"""multipart/related; start="{start}"; boundary=parts""" body (fun uri ->
             http.ListMethods uri client registry)
     Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", (List.exactlyOne methods).ToString())
 
