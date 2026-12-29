@@ -3,7 +3,7 @@ Before applying, trim trailing whitespace and final blank lines in both SDK file
 Use CRLF and keep a UTF-8 BOM only in ProvidedTypes.fsi.
 
 diff --git a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
-index 0236081b2853886a264655728d724e62b1455ded..4866ae3456f3f46ae21015253ccc143de99f9d4b 100644
+index 0236081b2853886a264655728d724e62b1455ded..ca5166fe0eb7e3d2b356be7695713e351520b7ce 100644
 --- a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
 +++ b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fs
 @@ -1033,6 +1033,9 @@ and ProvidedConstructor(isTgt: bool, attrs: MethodAttributes, parameters: Provid
@@ -33,7 +33,271 @@ index 0236081b2853886a264655728d724e62b1455ded..4866ae3456f3f46ae21015253ccc143d
          ProvidedProperty(false, propertyName, PropertyAttributes.None, propertyType, isStatic, Option.map K getter, Option.map K setter, Array.ofList indexParameters, K [| |])
  
      member __.AddXmlDocComputed xmlDocFunction = customAttributesImpl.AddXmlDocComputed xmlDocFunction
-@@ -16063,6 +16068,8 @@ namespace ProviderImplementation.ProvidedTypes
+@@ -8405,15 +8410,15 @@ namespace ProviderImplementation.ProvidedTypes
+                 |> Option.toObj
+ 
+         new () =
+-            let tmpFile = Path.GetTempFileName()
+-            let assemblyFileName = Path.ChangeExtension(tmpFile, "dll")
+-            File.Delete(tmpFile)
+-            let simpleName = Path.GetFileNameWithoutExtension(assemblyFileName)
++            let simpleName = "Generated_" + Guid.NewGuid().ToString("N")
++            let assemblyFileName = Path.Combine(Path.GetTempPath(), simpleName + ".dll")
+             ProvidedAssembly(AssemblyName(simpleName), assemblyFileName)
+ 
+         new (assemblyName, assemblyFileName) =
+             ProvidedAssembly(false, assemblyName, assemblyFileName, K [||])
+ 
++        member val internal OnCompilationFailure: unit -> unit = ignore with get, set
++
+         member __.BelongsToTargetModel = isTgt
+ 
+         member __.AddNestedTypes (types, enclosingGeneratedTypeNames) =
+@@ -9240,10 +9245,30 @@ namespace ProviderImplementation.ProvidedTypes
+         let getTargetAssemblies() =  flushTargetAssemblies(); targetAssemblies_
+         let getTargetAssembliesTable() = flushTargetAssemblies(); targetAssembliesTable_
+ 
++        // Generated assemblies belong to a particular application of a provider.
++        // Keep both models available while either is in use, without registering
++        // them permanently among the compiler's referenced assemblies.
++        let providedAssemblies = System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, Assembly>()
++        let generatedTargets = ResizeArray<WeakReference<Assembly>>()
++
++        let liveGeneratedAssemblies toTgt =
++            lock generatedTargets (fun () ->
++                [| for reference in generatedTargets do
++                       match reference.TryGetTarget() with
++                       | true, target when toTgt -> yield target
++                       | true, target -> yield snd (providedAssemblies.TryGetValue(target))
++                       | _ -> () |])
++
++        let tryFindGeneratedAssembly toTgt simpleName =
++            liveGeneratedAssemblies toTgt |> Array.tryFind (fun asm -> asm.GetName().Name = simpleName)
++
+         let tryBindTargetAssemblySimple(simpleName:string): Choice<Assembly, exn> =
+             let table = getTargetAssembliesTable()
+             if table.ContainsKey(simpleName) then table.[simpleName]
+-            else Choice2Of2 (Exception(sprintf "assembly %s not found" simpleName))
++            else
++                match tryFindGeneratedAssembly true simpleName with
++                | Some asm -> Choice1Of2 asm
++                | None -> Choice2Of2 (Exception(sprintf "assembly %s not found" simpleName))
+ 
+         let sourceAssembliesTable_ =  ConcurrentDictionary<string, Assembly>()
+         let sourceAssemblies_ = ResizeArray<_>()
+@@ -9281,10 +9306,16 @@ namespace ProviderImplementation.ProvidedTypes
+         // entries must be collectable once those variables are no longer referenced.
+         let varTableFwd = System.Runtime.CompilerServices.ConditionalWeakTable<Var, Var>()
+         let varTableBwd = System.Runtime.CompilerServices.ConditionalWeakTable<Var, Var>()
+-        let assemblyTableFwd = Dictionary<Assembly, Assembly>()
++        // Translations of provided types have the same lifetime as the types.
++        let providedTypes = System.Runtime.CompilerServices.ConditionalWeakTable<Type, Type>()
+         let typeTableFwd = Dictionary<Type, Type>()
+         let typeTableBwd = Dictionary<Type, Type>()
+ 
++        let tryFindType toTgt (t: Type) =
++            match t with
++            | :? ProvidedTypeDefinition as ptd when ptd.BelongsToTargetModel <> toTgt -> providedTypes.TryGetValue(t)
++            | _ -> (if toTgt then typeTableFwd else typeTableBwd).TryGetValue(t)
++
+         // Guards the translation tables above (type, var, and assembly). The F# compiler may
+         // translate types on several threads at once (e.g. ParallelCompilation, on by default in
+         // recent .NET SDKs). The check-then-create in convProvidedTypeDefToTgt, convVarToTgt/Src,
+@@ -9333,7 +9364,7 @@ namespace ProviderImplementation.ProvidedTypes
+         let typeBuilder = ProvidedTypeBuilder.typeBuilder
+         let rec convTypeRefUnsafe toTgt (t:Type) =
+             let table = (if toTgt then typeTableFwd else typeTableBwd)
+-            match table.TryGetValue(t) with
++            match tryFindType toTgt t with
+             | true, newT -> newT
+             | false, _ ->
+                 match t with
+@@ -9362,7 +9393,14 @@ namespace ProviderImplementation.ProvidedTypes
+                         | true, asm -> tryGetTypeFromAssembly toTgt t.Assembly.FullName fullName asm
+                         | _ -> None
+ 
+-                match bestGuess with
++                // In F# Interactive the host can supply a real reflection type
++                // from a generated assembly. Do not copy it into a strong table.
++                let resolved =
++                    bestGuess |> Option.orElseWith (fun () ->
++                        tryFindGeneratedAssembly toTgt asmSimpleName
++                        |> Option.bind (tryGetTypeFromAssembly toTgt t.Assembly.FullName fullName)
++                        |> Option.map (fun (typ, _) -> typ, false))
++                match resolved with
+                 | Some (newT, canSave) ->
+                     if canSave then table.[t] <- newT
+                     newT
+@@ -9389,8 +9427,7 @@ namespace ProviderImplementation.ProvidedTypes
+             lock typeTablesLock (fun () -> convTypeRefUnsafe toTgt t)
+ 
+         and convTypeUnsafe toTgt (t:Type) =
+-            let table = (if toTgt then typeTableFwd else typeTableBwd)
+-            match table.TryGetValue(t) with
++            match tryFindType toTgt t with
+             | true, newT -> newT
+             | false, _ ->
+                 let isSymbol = t :? ProvidedTypeSymbol
+@@ -9662,7 +9699,8 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+         and convProvidedTypeDefToTgtUnsafe (x: ProvidedTypeDefinition) =
+           if x.IsErased && x.BelongsToTargetModel then failwithf "unexpected target type definition '%O'" x
+-          match typeTableFwd.TryGetValue(x) with
++          match providedTypes.TryGetValue(x) with
++          | true, _ when x.BelongsToTargetModel -> x
+           | true, newT -> (newT :?> ProvidedTypeDefinition)
+           | false, _ ->
+             let container =
+@@ -9735,8 +9773,8 @@ namespace ProviderImplementation.ProvidedTypes
+                     x.NonNullable,
+                     x.HideObjectMethods, ProvidedTypeBuilder.typeBuilder)
+ 
+-            Debug.Assert(not (typeTableFwd.ContainsKey(x)))
+-            typeTableFwd.[x] <- xT
++            providedTypes.Add(x, xT)
++            providedTypes.Add(xT, x)
+             if x.IsNested then
+                 let parentT = (convTypeToTgt x.DeclaringType :?> ProvidedTypeDefinition)
+                 parentT.PatchDeclaringTypeOfMember xT
+@@ -9819,18 +9857,22 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+         and convProvidedAssembly (assembly: ProvidedAssembly) =
+           lock typeTablesLock (fun () ->
+-            match assemblyTableFwd.TryGetValue(assembly) with
++            match providedAssemblies.TryGetValue(assembly) with
++            | true, _ when assembly.BelongsToTargetModel -> assembly :> Assembly
+             | true, newT -> newT
+             | false, _ ->
+               let tgtAssembly = ProvidedAssembly(true, assembly.GetName(), assembly.Location, K(convCustomAttributesDataToTgt(assembly.GetCustomAttributesData())))
++              tgtAssembly.OnCompilationFailure <- assembly.OnCompilationFailure
+ 
+               for (types, enclosingGeneratedTypeNames) in assembly.GetTheTypes() do
+                   let typesT = Array.map convProvidedTypeDefToTgt types
+                   tgtAssembly.AddTheTypes (typesT, enclosingGeneratedTypeNames)
+ 
+-              assemblyTableFwd.Add(assembly, tgtAssembly)
+-              this.AddSourceAssembly(assembly)
+-              this.AddTargetAssembly(assembly.GetName(), tgtAssembly)
++              providedAssemblies.Add(assembly, tgtAssembly)
++              providedAssemblies.Add(tgtAssembly, assembly)
++              lock generatedTargets (fun () ->
++                  generatedTargets.RemoveAll(fun reference -> not (fst (reference.TryGetTarget()))) |> ignore
++                  generatedTargets.Add(WeakReference<Assembly>(tgtAssembly)))
+               (tgtAssembly :> Assembly))
+ 
+         let rec convNamespaceToTgt (x: IProvidedNamespace) =
+@@ -9865,9 +9907,9 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+         member __.ILGlobals = ilGlobals.Value
+ 
+-        member __.GetTargetAssemblies() =  getTargetAssemblies().ToArray()
++        member __.GetTargetAssemblies() = Array.append (getTargetAssemblies().ToArray()) (liveGeneratedAssemblies true)
+ 
+-        member __.GetSourceAssemblies() =  getSourceAssemblies().ToArray()
++        member __.GetSourceAssemblies() = Array.append (getSourceAssemblies().ToArray()) (liveGeneratedAssemblies false)
+ 
+         member __.FSharpCoreAssemblyVersion = fsharpCoreRefVersion.Force()
+ 
+@@ -13244,19 +13286,12 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+         let writeBytes (os: BinaryWriter) (chunk:byte[]) = os.Write(chunk, 0, chunk.Length)
+ 
+-        let writeBinaryAndReportMappings (outfile: string,
++        let writeBinaryAndReportMappings (outfile: string, output: Stream,
+                                           ilg: ILGlobals, pdbfile: string option, (* signer: ILStrongNameSigner option, *) portablePDB, embeddedPDB,
+                                           embedAllSource, embedSourceList, sourceLink, emitTailcalls, deterministic, showTimes, dumpDebugInfo ) modul =
+             let isDll = modul.IsDLL
+ 
+-            let os =
+-                try
+-                    // Ensure the output directory exists otherwise it will fail
+-                    let dir = Path.GetDirectoryName(outfile)
+-                    if not (Directory.Exists(dir)) then Directory.CreateDirectory(dir) |>ignore
+-                    new BinaryWriter(System.IO.File.OpenWrite(outfile))
+-                with e ->
+-                    failwith ("Could not open file for writing (binary mode): " + outfile + "\n" + e.ToString())
++            let os = new BinaryWriter(output)
+ 
+             let pdbData, pdbOpt, debugDirectoryChunk, debugDataChunk, debugEmbeddedPdbChunk, textV2P, mappings =
+                 try
+@@ -13873,17 +13908,9 @@ namespace ProviderImplementation.ProvidedTypes
+                          b0 reloc2; b1 reloc2; |]
+                   writePadding os "end of .reloc" (imageEndSectionPhysLoc - relocSectionPhysLoc - relocSectionSize)
+ 
+-                  os.Dispose()
+-
+                   pdbData, pdbOpt, debugDirectoryChunk, debugDataChunk, debugEmbeddedPdbChunk, textV2P, mappings
+-
+-                // Looks like a finally
+-                with e ->
+-                    (try
+-                        os.Dispose()
+-                        File.Delete outfile
+-                     with _ -> ())
+-                    reraise()
++                finally
++                    os.Dispose()
+ 
+             //Finished writing and signing the binary and debug info...
+             mappings
+@@ -13905,10 +13932,12 @@ namespace ProviderImplementation.ProvidedTypes
+              dumpDebugInfo:bool }
+ 
+         let WriteILBinary (outfile, (args: options), modul) =
+-            writeBinaryAndReportMappings (outfile,
++            use output = new MemoryStream()
++            writeBinaryAndReportMappings (outfile, output,
+                                           args.ilg, args.pdbfile, (* args.signer, *) args.portablePDB, args.embeddedPDB, args.embedAllSource,
+                                           args.embedSourceList, args.sourceLink, args.emitTailcalls, args.deterministic, args.showTimes, args.dumpDebugInfo) modul
+             |> ignore
++            output.ToArray()
+ 
+ //====================================================================================================
+ // ProvidedAssembly - model for generated assembly fragments
+@@ -14279,10 +14308,21 @@ namespace ProviderImplementation.ProvidedTypes
+               EntrypointElsewhere=None }
+         let mb = ILModuleBuilder(ILScopeRef.Local, "MainModule", Some manifest)
+         member __.MainModule = mb
+-        member __.Save() =
++        member __.GetBytes(hostedPrefix: string option) =
+             let il = mb.Content
+             let options: BinaryWriter.options = { ilg = ilg; pdbfile = None; portablePDB = false; embeddedPDB = false; embedAllSource = false; embedSourceList = []; sourceLink = ""; emitTailcalls = true; deterministic = false; showTimes = false; dumpDebugInfo = false }
+-            BinaryWriter.WriteILBinary (fileName, options, il)
++            let emit name =
++                let manifest = { il.ManifestOfAssembly with Name = name }
++                BinaryWriter.WriteILBinary (fileName, options, { il with Manifest = Some manifest })
++            // FSI emits non-collectible assemblies. Give identical code the
++            // same identity within this provider, independent of the temp path.
++            match hostedPrefix with
++            | Some prefix ->
++                use sha = System.Security.Cryptography.SHA256.Create()
++                let digest = sha.ComputeHash(emit "HostedContract")
++                assemblyName.Name <- prefix + BitConverter.ToString(digest).Replace("-", "")
++            | None -> ()
++            emit assemblyName.Name
+         override __.ToString() = "builder for " + (assemblyName.ToString())
+ 
+ 
+@@ -15929,7 +15969,7 @@ namespace ProviderImplementation.ProvidedTypes
+                 let ca = mkILCustomAttribMethRef (transCtorSpec attr.Constructor, constructorArgs, namedProps, namedFields)
+                 f ca
+ 
+-        member __.Compile(isHostedExecution) =
++        member __.Compile(hostedPrefix, loadHostedAssembly) =
+             let providedTypeDefinitionsT = targetAssembly.GetTheTypes() |> Array.collect (fun (tds, nsps) -> Array.map (fun td -> (td, nsps)) tds)
+             let ilg = context.ILGlobals
+             // Precompute the patterns shared by every CodeGenerator constructed below (see CodeGenPatterns)
+@@ -15946,7 +15986,8 @@ namespace ProviderImplementation.ProvidedTypes
+             // Set the Assembly on the type definitions
+             for (ptdT, _) in providedTypeDefinitionsT do
+                 if not ptdT.BelongsToTargetModel then failwithf "expected '%O' to belong to the target model" ptdT
+-                ptdT.SetAssemblyInternal (K (targetAssembly :> Assembly))
++                if ptdT.Assembly :? ProvidedAssembly then
++                    ptdT.SetAssemblyInternal (K (targetAssembly :> Assembly))
+ 
+             // phase 1 - define types
+             for (pt, enclosingGeneratedTypeNames) in providedTypeDefinitionsT do
+@@ -16063,6 +16104,8 @@ namespace ProviderImplementation.ProvidedTypes
  
                                      pb.SetConstant p.RawDefaultValue
  
@@ -42,8 +306,127 @@ index 0236081b2853886a264655728d724e62b1455ded..4866ae3456f3f46ae21015253ccc143d
                              // Delegate methods use Runtime implementation; they have no IL body
                              if isDelegateType then
                                  mb.SetImplementationFlags(MethodImplAttributes.Runtime ||| MethodImplAttributes.Managed)
+@@ -16240,20 +16283,11 @@ namespace ProviderImplementation.ProvidedTypes
+                             let minfo = pinfo.GetSetMethod(true)
+                             pb.SetSetMethod (methMap.[minfo :?> ProvidedMethod ]))
+ 
+-            //printfn "saving generated binary to '%s'" assemblyFileName
+-            assemblyBuilder.Save ()
+-            //printfn "re-reading generated binary from '%s'" assemblyFileName
+-            let reader = ILModuleReaderAfterReadingAllBytes(assemblyFileName, ilg)
+-            let bytes = File.ReadAllBytes(assemblyFileName)
+-#if DEBUG
+-            printfn "generated binary is at '%s'" assemblyFileName
+-#else
+-            File.Delete assemblyFileName
+-#endif
++            let bytes = assemblyBuilder.GetBytes(hostedPrefix)
+ 
+             // Use a real Reflection Load when running in F# Interactive
+-            if isHostedExecution then
+-                let realTargetAssembly = Assembly.Load(bytes)
++            if Option.isSome hostedPrefix then
++                let realTargetAssembly = loadHostedAssembly bytes
+                 for (ptdT, _) in providedTypeDefinitionsT do
+                     ptdT.SetAssemblyInternal (K realTargetAssembly)
+ 
+@@ -16292,6 +16326,37 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+ #if !NO_GENERATIVE
+         let theTable = ConcurrentDictionary<string, byte[]>()
++        // FSI can keep only a CLR type. Keep its translation available for
++        // each distinct loaded assembly, without retaining its image buffer.
++        let hostedPrefix = if config.IsHostedExecution then Some ("FSI_" + Guid.NewGuid().ToString("N") + "_") else None
++        let hosted = Dictionary<string, Assembly * ProvidedAssembly>()
++        let mutable generatedContents = System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, (unit -> byte[]) ref>()
++        let checkOpen () =
++            if isNull generatedContents then raise (ObjectDisposedException("provider"))
++
++        let loadHosted (model: ProvidedAssembly) (bytes: byte[]) =
++            lock hosted (fun () ->
++                checkOpen ()
++                let name = model.GetName().Name
++                match hosted.TryGetValue(name) with
++                | true, (loaded, _) -> loaded
++                | _ ->
++                    let loaded = Assembly.Load(bytes)
++                    hosted.Add(name, (loaded, model))
++                    loaded)
++
++        let imageFor (assembly: Assembly) =
++            lock hosted (fun () ->
++                checkOpen ()
++                let model, prefix =
++                    match assembly with
++                    | :? ProvidedAssembly -> assembly, hostedPrefix
++                    | _ ->
++                        match hosted.TryGetValue(assembly.GetName().Name) with
++                        | true, (loaded, model) when obj.ReferenceEquals(assembly, loaded) -> model :> Assembly, None
++                        | _ -> assembly, None
++                let contents = generatedContents.GetValue(model, fun _ -> ref (K null))
++                model, prefix, contents)
+ 
+         // When using hosted execution (i.e. in F# Interactive), ensure the generated assembly for a generated type is
+         // actually fully compiled and loaded as a reflection-load assembly before handing the type back to the API.
+@@ -16303,7 +16368,8 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+                 // We expect the results reported by t.Assembly to actually change after this call, because the act of compilation
+                 // when isHostedExecution=true replaces the Assembly object reported.
+-                (this :> ITypeProvider).GetGeneratedAssemblyContents(origAssembly) |> ignore
++                if origAssembly :? ProvidedAssembly then
++                    (this :> ITypeProvider).GetGeneratedAssemblyContents(origAssembly) |> ignore
+ 
+                 //printfn "t.Assembly = %O" t.Assembly
+                 //printfn "t.Assembly.Location = %O" t.Assembly.Location
+@@ -16347,6 +16413,13 @@ namespace ProviderImplementation.ProvidedTypes
+ 
+         let disposing = Event<EventHandler, EventArgs>()
+ 
++#if !NO_GENERATIVE
++        do disposing.Publish.Add(fun _ ->
++            lock hosted (fun () ->
++                theTable.Clear()
++                hosted.Clear()
++                generatedContents <- null))
++#endif
+ 
+ #if !FX_NO_LOCAL_FILESYSTEM
+         let probingFolders = ResizeArray()
+@@ -16513,12 +16586,26 @@ namespace ProviderImplementation.ProvidedTypes
+                 match theTable.TryGetValue key with
+                 | true, bytes -> bytes
+                 | _ ->
+-                    let bytes =
+-                        match assembly with
+-                        | :? ProvidedAssembly as targetAssembly -> AssemblyCompiler(targetAssembly, ctxt).Compile(config.IsHostedExecution)
+-                        | _ -> File.ReadAllBytes assembly.ManifestModule.FullyQualifiedName
+-                    theTable.[key] <- bytes
+-                    bytes
++                    // Compile a given assembly on only one thread at a time.
++                    let model, prefix, contents = imageFor assembly
++                    lock contents (fun () ->
++                        match contents.Value() with
++                        | null ->
++                            let bytes =
++                                match model with
++                                | :? ProvidedAssembly as targetAssembly ->
++                                    try AssemblyCompiler(targetAssembly, ctxt).Compile(prefix, loadHosted targetAssembly)
++                                    with _ ->
++                                        targetAssembly.OnCompilationFailure()
++                                        reraise()
++                                | _ -> File.ReadAllBytes assembly.ManifestModule.FullyQualifiedName
++                            if config.IsHostedExecution then
++                                let weak = WeakReference<byte[]>(bytes)
++                                contents.Value <- fun () -> snd (weak.TryGetTarget())
++                            else
++                                contents.Value <- K bytes
++                            bytes
++                        | bytes -> bytes)
+ 
+ #if !NO_GENERATIVE
+         member __.RegisterGeneratedTargetAssembly (fileName:string) =
 diff --git a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
-index 6f2b7b708fd0e256219ac91d8ff81e7789a4bf5f..2a785d0cfa8a7462746f325ee8770c7c1cf4c7c1 100644
+index 6f2b7b708fd0e256219ac91d8ff81e7789a4bf5f..b698b360c95fffdfb12c9433c58f27e806d73e5d 100644
 --- a/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
 +++ b/paket-files/fsprojects/FSharp.TypeProviders.SDK/src/ProvidedTypes.fsi
 @@ -56,6 +56,7 @@ type ProvidedConstructor =
@@ -72,3 +455,17 @@ index 6f2b7b708fd0e256219ac91d8ff81e7789a4bf5f..2a785d0cfa8a7462746f325ee8770c7c
      /// Emulate the F# type provider type erasure mechanism to get the
      /// actual (erased) type. We erase ProvidedTypes to their base type
      /// and we erase array of provided type to array of base type. In the
+@@ -372,9 +375,12 @@ type ProvidedAssembly =
+     /// Create a provided generated assembly
+     new: assemblyName: AssemblyName * assemblyFileName:string -> ProvidedAssembly
+ 
+-    /// Create a provided generated assembly using a temporary file as the interim assembly storage
++    /// Create a provided generated assembly with a unique location and emit its image in memory
+     new: unit -> ProvidedAssembly
+ 
++    /// Notify the provider if the compiler cannot emit this assembly.
++    member internal OnCompilationFailure: (unit -> unit) with get, set
++
+     /// Emit the given provided type definitions as part of the assembly
+     /// and adjust the 'Assembly' property of all provided type definitions to return that
+     /// assembly.

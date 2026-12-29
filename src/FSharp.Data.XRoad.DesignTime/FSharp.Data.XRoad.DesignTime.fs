@@ -4,8 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Net.Http
 open System.Reflection
-open System.Security.Cryptography
-open System.Text
+open System.Runtime.CompilerServices
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
@@ -32,16 +31,20 @@ module internal Helpers =
           AllowedSchemaOrigins = Http.parseSchemaOrigins origins
           TrustedCertificate = certificate }
 
+    // All service generators append ForceRefresh after their string parameters.
+    let generationArguments (args: obj array) =
+        args[..args.Length - 2] |> Array.map unbox<string>, unbox<bool> (Array.last args)
+
     let (|WsdlArguments|) args =
-        match Array.map unbox<string> args with
-        | [| input; language; filter; origins |] -> input, options language filter origins None
+        match generationArguments args with
+        | [| input; language; filter; origins |], refresh -> input, options language filter origins None, refresh
         | _ -> failwith "never"
 
     let (|MetaServiceArguments|) args =
-        match Array.map unbox<string> args with
-        | [| address; client; service; language; filter; baseUri; origins; fingerprint |] ->
+        match generationArguments args with
+        | [| address; client; service; language; filter; baseUri; origins; fingerprint |], refresh ->
             let server = Http.SecurityServer(Uri(address), fingerprint)
-            server, client, service, baseUri, options language filter origins server.Certificate
+            server, client, service, baseUri, options language filter origins server.Certificate, refresh
         | _ -> failwith "never"
 
     let toStaticParams def =
@@ -113,15 +116,15 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         ])
         serviceTy
 
-    let createServicesType server clientId (ownerId: XRoadMemberIdentifier) =
+    let createServicesType listMethods clientId (ownerId: XRoadMemberIdentifier) =
         let servicesTy = ProvidedTypeDefinition("Services", Some typeof<obj>, hideObjectMethods=true)
         servicesTy.AddXmlDoc($"Services defined for {ownerId}.")
         addDiscovery servicesTy (fun () ->
-            http.ListMethods server clientId ownerId
+            listMethods ownerId
             |> List.map (fun serviceId -> createServiceTy clientId serviceId :> MemberInfo))
         servicesTy
 
-    let createXRoadSubsystemType server clientId (subsystemId: XRoadMemberIdentifier) =
+    let createXRoadSubsystemType listMethods clientId (subsystemId: XRoadMemberIdentifier) =
         let xRoadInstance, memberClass, memberCode, subsystemCode = (subsystemId.XRoadInstance, subsystemId.MemberClass, subsystemId.MemberCode, subsystemId.SubsystemCode)
         let subsystemTy = ProvidedTypeDefinition(subsystemCode, Some typeof<obj>, hideObjectMethods=true)
         subsystemTy.AddXmlDoc (sprintf "Subsystem %s." subsystemCode)
@@ -130,11 +133,11 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, memberClass, memberCode, subsystemCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, subsystemId.ToString()) :> MemberInfo
 
-            yield createServicesType server clientId subsystemId :> MemberInfo
+            yield createServicesType listMethods clientId subsystemId :> MemberInfo
         ])
         subsystemTy
 
-    let createXRoadMemberType server clientId xRoadInstance xRoadMemberClassName (xRoadMember: Http.XRoadMember) =
+    let createXRoadMemberType listMethods clientId xRoadInstance xRoadMemberClassName (xRoadMember: Http.XRoadMember) =
         let xRoadMemberCode = xRoadMember.Code
         let xRoadMemberId = XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMember.Code)
         let xRoadMemberTy = ProvidedTypeDefinition(sprintf "%s (%s)" xRoadMember.Name xRoadMember.Code, Some typeof<obj>, hideObjectMethods=true)
@@ -145,7 +148,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode).ToString()) :> MemberInfo
 
-            yield createServicesType server clientId xRoadMemberId :> MemberInfo
+            yield createServicesType listMethods clientId xRoadMemberId :> MemberInfo
 
             match xRoadMember.Subsystems with
             | [] -> ()
@@ -156,28 +159,55 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
                     subsystems
                     |> List.map (fun subsystem ->
                         let subsystemId = XRoadMemberIdentifier(xRoadMemberId.XRoadInstance, xRoadMemberId.MemberClass, xRoadMemberId.MemberCode, subsystem)
-                        createXRoadSubsystemType server clientId subsystemId :> MemberInfo
+                        createXRoadSubsystemType listMethods clientId subsystemId :> MemberInfo
                     )
                 )
                 yield subsystemsTy :> MemberInfo
         ])
         xRoadMemberTy
 
-    let createXRoadMemberClassType server clientId xRoadInstance (xRoadMemberClass: Http.XRoadMemberClass) =
+    // Two names for one producer must show the same services even if another
+    // generation refreshes or evicts the provider-wide entry between lookups.
+    // Only the pending aliases own the key. Disposal releases their snapshots.
+    let mutable aliases = ConditionalWeakTable<obj, ConcurrentDictionary<string, XRoadServiceIdentifier list option ref>>()
+    do this.Disposing.Add(fun _ -> aliases <- ConditionalWeakTable())
+
+    let shareMethods listMethods =
+        let memberKey = obj()
+        fun (owner: XRoadMemberIdentifier) ->
+            let services = aliases.GetOrCreateValue(memberKey)
+            let snapshot = services.GetOrAdd(owner.SubsystemCode, fun _ -> ref None)
+            lock snapshot (fun () ->
+                match snapshot.Value with
+                | Some result -> result
+                | None ->
+                    let result = listMethods owner
+                    snapshot.Value <- Some result
+                    result)
+
+    let createXRoadMemberClassType listMethods clientId xRoadInstance (xRoadMemberClass: Http.XRoadMemberClass) =
         let xRoadMemberClassTy = ProvidedTypeDefinition(xRoadMemberClass.Name, Some typeof<obj>, hideObjectMethods=true)
         xRoadMemberClassTy.AddXmlDoc(xRoadMemberClass.Name)
         xRoadMemberClassTy.AddMember(ProvidedField.Literal("Name", typeof<string>, xRoadMemberClass.Name))
         xRoadMemberClassTy.AddMembersDelayed (fun _ ->
-            xRoadMemberClass.Members |> List.map (fun xRoadMember -> createXRoadMemberType server clientId xRoadInstance xRoadMemberClass.Name xRoadMember :> MemberInfo)
+            let shared =
+                xRoadMemberClass.Members
+                |> List.countBy _.Code
+                |> List.choose (fun (code, count) -> if count > 1 then Some (code, shareMethods listMethods) else None)
+                |> Map.ofList
+            xRoadMemberClass.Members |> List.map (fun memberInfo ->
+                let lookup = shared.TryFind(memberInfo.Code) |> Option.defaultValue listMethods
+                createXRoadMemberType lookup clientId xRoadInstance xRoadMemberClass.Name memberInfo :> MemberInfo)
         )
         xRoadMemberClassTy
 
     let createProducersType server clientId xRoadInstance forceRefresh =
+        let listMethods owner = http.ListMethods server clientId owner forceRefresh
         let producersTy = ProvidedTypeDefinition("Producers", Some typeof<obj>, hideObjectMethods=true)
         producersTy.AddXmlDoc("All available producers in particular v6 X-Road instance.")
         addDiscovery producersTy (fun () ->
             http.ListClients server xRoadInstance forceRefresh
-            |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType server clientId xRoadInstance xRoadMemberClass :> MemberInfo))
+            |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType listMethods clientId xRoadInstance xRoadMemberClass :> MemberInfo))
         producersTy
 
     let createCentralServicesType server xRoadInstance forceRefresh =
@@ -262,7 +292,11 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
 type private ServiceDescriptionSource =
     | MetaService of server: string * client: string * service: string * schemaBaseUri: string
     | WsdlLocation of string
-    | InlineWsdlHash of string
+    | InlineWsdl of input: string * resolutionFolder: string
+
+type private CachedDescription =
+    { IsCurrent: unit -> bool
+      Generate: string -> ProvidedTypeDefinition }
 
 [<TypeProvider>]
 type XRoadServiceProvider (config: TypeProviderConfig) as this =
@@ -274,23 +308,39 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
     // check we contain a copy of runtime files, and are not referencing the runtime DLL
     do assert (typeof<XRoadMemberIdentifier>.Assembly.GetName().Name = asm.GetName().Name)
 
-    let typeCache = ConcurrentDictionary<string * ServiceDescriptionSource * GenerationOptions, ProvidedTypeDefinition>()
+    let descriptions = Http.BoundedCache<ServiceDescriptionSource * GenerationOptions, CachedDescription>(8)
     let http = createHttpClient this
+    do this.Disposing.Add(fun _ -> descriptions.Close())
 
-    let generateServiceType typeName (schema: ProducerDescription) =
+    let generateServiceType typeName (schema: ProducerDescription) onFailure =
         let asm = ProvidedAssembly()
+        asm.OnCompilationFailure <- onFailure
         let serviceTy = ProvidedTypeDefinition(asm, ns, typeName, Some typeof<obj>, isErased=false)
         serviceTy.AddMembers(Builder.buildServiceTypeMembers schema)
         asm.AddTypes([serviceTy])
         serviceTy
 
-    let reloadOrGenerateServiceType typeName source options getSchema =
-        let key = typeName, source, options
-        typeCache.GetOrAdd(key, fun _ -> getSchema () |> generateServiceType typeName)
+    let reloadOrGenerateServiceType typeName source options refresh getSchema =
+        // Cache the parsed description and its complete schema graph together.
+        // Refresh and eviction also retire every type generated from that graph.
+        let load () =
+            let files = Http.LocalInputs()
+            let schema = getSchema files
+            // Assembly emission can happen after a newer refresh. Mark only
+            // the description that produced the failed assembly as stale.
+            let mutable failed = false
+            let invalidate () = Volatile.Write(&failed, true)
+            let isCurrent () = not (Volatile.Read(&failed)) && files.IsCurrent
+            let types = Http.BoundedCache<string, ProvidedTypeDefinition>(8)
+            let generate name = types.GetOrLoad name false (fun () -> generateServiceType name schema invalidate)
+            generate typeName |> ignore
+            { IsCurrent = isCurrent; Generate = generate }
+        let description = descriptions.GetValidOrLoad (source, options) refresh (fun entry -> entry.IsCurrent()) load
+        description.Generate typeName
 
-    let generateInstanceUsingMetaService typeName (MetaServiceArguments (server, clientId, serviceId, schemaBaseUri, options)) =
+    let generateInstanceUsingMetaService typeName (MetaServiceArguments (server, clientId, serviceId, schemaBaseUri, options, refresh)) =
         let source = MetaService(server.Uri.OriginalString, clientId, serviceId, schemaBaseUri)
-        reloadOrGenerateServiceType typeName source options (fun () ->
+        reloadOrGenerateServiceType typeName source options refresh (fun files ->
             let referenceBase =
                 match Uri.TryCreate(schemaBaseUri, UriKind.Absolute) with
                 | _ when String.IsNullOrWhiteSpace(schemaBaseUri) -> None
@@ -299,30 +349,28 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
             let clientId = XRoadMemberIdentifier.Parse(clientId)
             let serviceId = XRoadServiceIdentifier.Parse(serviceId)
             let document = http.GetWsdl server clientId serviceId
-            ProducerDescription.Load(http, document, options, securityServerUri = server.Uri, ?schemaBaseUri = referenceBase)
+            ProducerDescription.Load(http, document, options, securityServerUri = server.Uri, ?schemaBaseUri = referenceBase, localInputs = files)
         )
 
     let generateInstanceUsingServiceDescription typeName args =
-        match Array.map unbox<string> args with
-        | [| location; language; filter; origins; fingerprint |] ->
+        match generationArguments args with
+        | [| location; language; filter; origins; fingerprint |], refresh ->
             let uri = Http.resolveUri config.ResolutionFolder location
             let options = options language filter origins (Http.trustedCertificate uri fingerprint)
-            reloadOrGenerateServiceType typeName (WsdlLocation location) options (fun () ->
-                ProducerDescription.Load(http, uri, options))
+            reloadOrGenerateServiceType typeName (WsdlLocation uri.OriginalString) options refresh (fun files ->
+                ProducerDescription.Load(http, uri, options, files))
         | _ -> failwith "never"
 
-    let computeHash =
-        let sha1 = SHA1.Create()
-        (fun (input: string) ->
-            let hash = sha1.ComputeHash(Encoding.UTF8.GetBytes(input))
-            Convert.ToBase64String(hash)
+    let generateInstanceFromString typeName (WsdlArguments (input, options, refresh)) =
+        let folder = config.ResolutionFolder
+        reloadOrGenerateServiceType typeName (InlineWsdl(input, folder)) options refresh (fun files ->
+            let document = XDocument.Parse(input, LoadOptions.SetLineInfo)
+            ProducerDescription.Load(http, document, options, folder, files)
         )
 
-    let generateInstanceFromString typeName (WsdlArguments (input, options)) =
-        reloadOrGenerateServiceType typeName (InlineWsdlHash(computeHash input)) options (fun () ->
-            let document = XDocument.Parse(input, LoadOptions.SetLineInfo)
-            ProducerDescription.Load(http, document, options, config.ResolutionFolder)
-        )
+    let forceRefreshParameter () =
+        ProvidedStaticParameter("ForceRefresh", typeof<bool>, false),
+        "Set to true to reload the service description and its XML schemas each time the compiler invokes the provider."
 
     let allowedSchemaOriginsParameter () =
         ProvidedStaticParameter("AllowedSchemaOrigins", typeof<string>, ""),
@@ -337,6 +385,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("SchemaBaseUri", typeof<string>, ""), "Absolute base URI for relative schema locations in the getWsdl attachment. End a directory URI with '/'. This grants no network access."
         allowedSchemaOriginsParameter ()
         trustedCertificateParameter ()
+        forceRefreshParameter ()
     ]
 
     let serviceDescriptionStaticParameters = [
@@ -345,6 +394,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("Filter", typeof<string>, ""), "Comma separated list of operations which should be included in definitions. By default, all operations are included."
         allowedSchemaOriginsParameter ()
         trustedCertificateParameter ()
+        forceRefreshParameter ()
     ]
 
     let fromStringStaticParameters = [
@@ -352,6 +402,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("LanguageCode", typeof<string>, "et"), "Specify language code that is extracted as documentation tooltips. Default value is estonian (et)."
         ProvidedStaticParameter("Filter", typeof<string>, ""), "Comma separated list of operations which should be included in definitions. By default, all operations are included."
         allowedSchemaOriginsParameter ()
+        forceRefreshParameter ()
     ]
 
     let createTypes () = [

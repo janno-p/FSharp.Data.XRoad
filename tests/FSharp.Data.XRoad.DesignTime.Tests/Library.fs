@@ -47,7 +47,7 @@ let ``Service discovery reads the SOAP part identified by the multipart start pa
     use http = new Http.Client()
     let methods, _ =
         SoapServer.reply $"""multipart/related; start="{start}"; boundary=parts""" body (fun uri ->
-            http.ListMethods (Http.SecurityServer uri) client registry)
+            http.ListMethods (Http.SecurityServer uri) client registry false)
     Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", (List.exactlyOne methods).ToString())
 
 [<Fact>]

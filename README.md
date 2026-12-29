@@ -1,7 +1,8 @@
 
 This is a simple F# type provider.  It has separate design-time and runtime assemblies.
 
-Paket is used to acquire the type provider SDK and build the nuget package (you can remove this use of paket if you like)
+The design-time project uses the checked-in Type Providers SDK with [local changes](docs/FSharp.TypeProviders.SDK.patch).
+Paket manages dependencies and builds the NuGet package.
 
 ## Design-time downloads
 
@@ -14,8 +15,35 @@ Service discovery, `getWsdl`, and downloads of WSDL and XML schemas have these l
 - For `listMethods` and `getWsdl` requests, the provider accepts only HTTP 307 and 308 redirects.
 - The provider rejects discovery and direct WSDL or schema responses over 32 MiB. This limit excludes multipart `getWsdl` responses.
 
-`LoadXRoadInstance` keeps up to eight member lists and eight central service lists in memory per provider instance.
-Set `ForceRefresh` to `true` to request fresh lists when the provider runs.
+### Refresh remote metadata
+
+`ForceRefresh` defaults to `false` on all four providers.
+To get the latest service description and XML schemas, set `ForceRefresh` to `true`:
+
+```fsharp
+type Registry = GenerateTypesUsingServiceDescription<
+    "https://server.example.org/registry.wsdl",
+    ForceRefresh = true>
+```
+
+With `ForceRefresh = true`, the provider reloads the description and its dependencies each time the compiler requests a type.
+The provider downloads each shared schema once per generation request.
+`GenerateTypesUsingMetaService` also repeats the `getWsdl` request.
+`GenerateTypesFromString` can refresh remote schemas that you permit in `AllowedSchemaOrigins`.
+If an incremental build skips the compiler, the provider cannot refresh the data.
+
+`LoadXRoadInstance` requests each list only when you explore it, even with `ForceRefresh = true`.
+Within one exploration, two names for the same producer share the first successful result.
+Across explorations, the provider caches up to eight member lists, eight central service lists and eight lists of services by producer.
+The service generators share up to eight parsed descriptions with their schemas per provider instance.
+Reuse requires the same source, identifiers, generation options, document base, permitted origins and certificate trust.
+Before reuse, the provider reads the local files again to detect changes.
+If a local file changes, the provider reloads the description and its dependencies.
+Each provider keeps successful results in memory and clears them on disposal.
+
+F# Interactive keeps executable assemblies loaded for the session.
+After a refresh, the provider reuses the loaded assembly if the generated code is identical.
+It keeps the type mapping for each distinct assembly until you dispose of the provider.
 
 ### Trust a self-signed HTTPS certificate
 
@@ -88,4 +116,4 @@ The base URI grants no network access.
 
     paket pack src\FSharp.Data.XRoad --version 0.0.1
 
-Status: https://github.com/fsprojects/FSharp.TypeProviders.SDK/commit/6149ed507f15caa68a475808bcf5b3c2f52a4d34
+SDK base: [fsprojects/FSharp.TypeProviders.SDK at da1c09d](https://github.com/fsprojects/FSharp.TypeProviders.SDK/commit/da1c09de3cd579082518703dd582acba7d7e83e8).

@@ -34,26 +34,66 @@ let private config () =
         |> Array.distinct
     TypeProviderConfig((fun _ -> true), ReferencedAssemblies = references)
 
-let private apply (provider: ITypeProvider) name arguments =
+let private applyNamed (provider: ITypeProvider) typeName name arguments =
     let ns = provider.GetNamespaces() |> Array.exactlyOne
-    provider.ApplyStaticArguments(ns.ResolveTypeName(name), [| "Fixture" |], arguments)
+    provider.ApplyStaticArguments(ns.ResolveTypeName(name), [| typeName |], arguments)
+
+let private apply provider = applyNamed provider "Fixture"
+
+[<Fact>]
+let ``ForceRefresh defaults to false on discovery and all service generators`` () =
+    let check (provider: ITypeProvider) =
+        for root in (provider.GetNamespaces() |> Array.exactlyOne).GetTypes() do
+            let refresh = provider.GetStaticParameters(root) |> Array.filter (fun p -> p.Name = "ForceRefresh") |> Array.exactlyOne
+            Assert.Equal(box false, refresh.RawDefaultValue)
+    use discovery = new XRoadInstanceProvider(config())
+    use services = new XRoadServiceProvider(config())
+    check discovery
+    check services
 
 let private instanceWithCertificate provider (fingerprint: string) (uri: Uri) =
     apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false; fingerprint |]
 
 let private instance provider = instanceWithCertificate provider ""
 
-let private generateForServiceWithCertificate provider (fingerprint: string) (service: string) (origins: string) (schemaBaseUri: string) (uri: Uri) =
-    apply provider "GenerateTypesUsingMetaService"
-        [| uri.AbsoluteUri; client.ToString(); service; "en"; ""; schemaBaseUri; origins; fingerprint |]
-
 let private lookup = "SERVICE:EE/GOV/456/registry/lookup/v1"
+
+type private Generation =
+    { Name: string
+      Client: string
+      Service: string
+      Language: string
+      Filter: string
+      BaseUri: string
+      Origins: string
+      Fingerprint: string
+      Refresh: bool }
+
+    member g.Meta provider (address: string) =
+        applyNamed provider g.Name "GenerateTypesUsingMetaService"
+            [| address; g.Client; g.Service; g.Language; g.Filter; g.BaseUri; g.Origins; g.Fingerprint; g.Refresh |]
+
+    member g.Location provider (source: string) =
+        applyNamed provider g.Name "GenerateTypesUsingServiceDescription"
+            [| source; g.Language; g.Filter; g.Origins; g.Fingerprint; g.Refresh |]
+
+    member g.Inline provider (input: string) =
+        applyNamed provider g.Name "GenerateTypesFromString" [| input; g.Language; g.Filter; g.Origins; g.Refresh |]
+
+let private fixture =
+    { Name = "Fixture"; Client = client.ToString(); Service = lookup; Language = "en"; Filter = ""
+      BaseUri = ""; Origins = ""; Fingerprint = ""; Refresh = false }
+
+let private generateForServiceWithCertificate provider fingerprint service origins schemaBaseUri (uri: Uri) =
+    let generation = { fixture with Service = service; BaseUri = schemaBaseUri; Origins = origins; Fingerprint = fingerprint }
+    generation.Meta provider uri.AbsoluteUri
+
 let private generateForService provider = generateForServiceWithCertificate provider ""
 let private generateUsingMetaServiceWithOrigins provider = generateForService provider lookup
 let private generateUsingMetaService provider = generateUsingMetaServiceWithOrigins provider ""
 
-let private generateFromLocationWithCertificate provider (fingerprint: string) (origins: string) (source: string) =
-    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; ""; origins; fingerprint |]
+let private generateFromLocationWithCertificate provider fingerprint origins source =
+    { fixture with Origins = origins; Fingerprint = fingerprint }.Location provider source
 
 let private generateFromLocationWithOrigins provider = generateFromLocationWithCertificate provider ""
 
@@ -71,8 +111,22 @@ let private nested name (parent: Type) =
 let private literal name (parent: Type) =
     parent.GetField(name, BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly).GetRawConstantValue() :?> string
 
+let private assertRedacted (diagnostic: string) =
+    Assert.DoesNotContain("private-", diagnostic, StringComparison.OrdinalIgnoreCase)
+
+let private checkDiagnostic (operation: string) (reason: string) (diagnostic: string) =
+    Assert.Contains(operation, diagnostic)
+    Assert.Contains(reason, diagnostic)
+    assertRedacted diagnostic
+
 let private xml stream (body: string) =
     respond stream "text/xml" (Encoding.UTF8.GetBytes(body))
+
+let private serveDescription wsdl (request: Request) stream =
+    if request.Method = "GET" then xml stream wsdl
+    else
+        let contentType, body = wsdlResponse wsdl
+        respond stream contentType body
 
 let private redirect stream location =
     write stream $"HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -157,28 +211,150 @@ let ``Discovery reuses the member list until refresh or provider disposal`` () =
     Assert.Equal(3, server.Requests.Length)
 
 [<Fact>]
-let ``A slower discovery request cannot replace a refreshed central service list`` () =
+let ``Discovery reuses services for the same client and producer until refresh or disposal`` () =
+    let mutable version = "v1"
+    use server = new Server(fun request stream ->
+        if request.Method = "GET" then xml stream clients
+        else xml stream (listMethodsResponse "registry" version))
+    let explore provider (clientId: string) subsystem (refresh: bool) expected =
+        apply provider "LoadXRoadInstance" [| server.Uri.AbsoluteUri; clientId; refresh; "" |]
+        |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+        |> nested "Subsystems" |> nested subsystem |> nested "Services" |> nested $"lookup/{expected}" |> ignore
+    let current provider = explore provider (client.ToString()) "registry"
+    do
+        use provider = new XRoadInstanceProvider(config())
+        current provider false "v1"
+        version <- "v2"
+        current provider false "v1"
+        explore provider "MEMBER:EE/GOV/123" "registry" false "v2"
+        explore provider (client.ToString()) "other" false "v2"
+        version <- "v3"
+        current provider true "v3"
+        current provider false "v3"
+    version <- "v4"
+    use next = new XRoadInstanceProvider(config())
+    current next false "v4"
+    Assert.Equal<string>([ "GET"; "POST"; "POST"; "POST"; "GET"; "POST"; "GET"; "POST" ],
+                         server.Requests |> Array.map _.Method)
+
+let private aliases =
+    let other = clients.Split('\n') |> Array.find (fun line -> line.Contains(">other<"))
+    let more = [for n in 1..8 -> other.Replace(">other<", $">other{n}<")] |> String.concat "\n"
+    clients.Replace(">789<", ">456<").Replace(other, more)
+
+let private exploreAliases provider (server: Server) (refresh: bool) =
+    let members =
+        apply provider "LoadXRoadInstance" [| server.Uri.AbsoluteUri; client.ToString(); refresh; "" |]
+        |> nested "Producers" |> nested "GOV"
+    fun memberName subsystem ->
+        let memberType = nested memberName members
+        let producer = if subsystem = "" then memberType else memberType |> nested "Subsystems" |> nested subsystem
+        nested "Services" producer
+
+[<Theory>]
+[<InlineData("", false)>]
+[<InlineData("", true)>]
+[<InlineData("registry", false)>]
+[<InlineData("registry", true)>]
+let ``Discovery aliases share one result after eviction and a refresh in another generation`` (subsystem: string, refresh: bool) =
+    let mutable version = "v1"
+    use server = new Server(fun request stream ->
+        xml stream (if request.Method = "GET" then aliases else listMethodsResponse subsystem version))
+    use provider = new XRoadInstanceProvider(config())
+    let services = exploreAliases provider server refresh
+    Assert.Single(server.Requests) |> ignore
+    let check lookup name expected = lookup name subsystem |> nested $"lookup/{expected}" |> ignore
+    check services "Agency (456)" "v1"
+    for n in 1..8 do services "Agency (456)" $"other{n}" |> nested "lookup/v1" |> ignore
+    version <- "v2"
+    check services "Office (456)" "v1"
+    let second = exploreAliases provider server true
+    check second "Agency (456)" "v2"
+    version <- "v3"
+    check (exploreAliases provider server true) "Agency (456)" "v3"
+    check second "Office (456)" "v2"
+    Assert.Equal(11, server.Requests |> Array.filter (fun r -> r.Method = "POST") |> Array.length)
+
+[<Fact>]
+let ``An alias can retry a failed listMethods request`` () =
+    let mutable failed = true
+    use server = new Server(fun request stream ->
+        if request.Method = "GET" then xml stream aliases
+        elif failed then write stream "HTTP/1.1 503 private-error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        else xml stream methods)
+    use provider = new XRoadInstanceProvider(config())
+    let services = exploreAliases provider server true
+    services "Agency (456)" "registry" |> literal "<Note>" |> checkDiagnostic "listMethods" "HTTP 503"
+    failed <- false
+    services "Office (456)" "registry" |> nested "lookup/v1" |> ignore
+    Assert.Equal<string>([ "GET"; "POST"; "POST" ], server.Requests |> Array.map _.Method)
+
+[<Fact>]
+let ``Unexplored services cannot reuse a discovery result after disposal`` () =
+    use server = new Server(fun request stream ->
+        xml stream (if request.Method = "GET" then aliases else methods))
+    let pending =
+        use provider = new XRoadInstanceProvider(config())
+        let services = exploreAliases provider server false
+        services "Agency (456)" "registry" |> nested "lookup/v1" |> ignore
+        services "Office (456)" "registry"
+    Assert.Equal(ObjectDisposedException("provider").Message, pending |> literal "<Note>")
+    Assert.Equal<string>([ "GET"; "POST" ], server.Requests |> Array.map _.Method)
+
+let discoveryRaces =
+    let cases = TheoryData<string, bool, bool>()
+    for operation in ["listClients"; "listCentralServices"; "listMethods"] do
+        cases.Add(operation, false, false)
+        cases.Add(operation, false, true)
+        cases.Add(operation, true, false)
+    cases
+
+[<Theory>]
+[<MemberData(nameof discoveryRaces)>]
+let ``A slower request cannot hide a refresh or restore an evicted discovery list`` (operation: string, refreshFirst: bool, evict: bool) =
+    let body, read =
+        match operation with
+        | "listClients" ->
+            (fun (code: string) -> clients.Replace("Agency", code)),
+            (fun (http: Http.Client) server refresh ->
+                let members = (http.ListClients server "EE" refresh |> List.exactlyOne).Members
+                (members |> List.find (fun m -> m.Code = "456")).Name)
+        | "listCentralServices" ->
+            (fun code -> central.Replace("lookupPerson", code)),
+            (fun http server refresh -> http.ListCentralServices server "EE" refresh |> List.exactlyOne)
+        | "listMethods" ->
+            listMethodsResponse "registry",
+            (fun http server refresh -> (http.ListMethods server client producer refresh |> List.exactlyOne).ServiceVersion)
+        | _ -> failwith $"Unexpected operation {operation}"
     let response code =
-        new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(central.Replace("lookupPerson", code)))
+        new HttpResponseMessage(HttpStatusCode.OK, Content = new StringContent(body code, Encoding.UTF8, "text/xml"))
     use started = new ManualResetEventSlim()
     let original = TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable reply = if refreshFirst then "ordinary" else "refreshed"
     let handler =
         { new HttpClientHandler() with
             override _.SendAsync(_, _) =
-                if started.IsSet then Task.FromResult(response "refreshed")
+                if started.IsSet then Task.FromResult(response reply)
                 else
                     started.Set()
                     original.Task }
     use http = new Http.Client(handler = handler)
-    let getList = http.ListCentralServices (Http.SecurityServer(Uri("https://server.test/"))) "EE"
-    let pending = Task.Run(fun () -> getList false)
+    let list key refresh =
+        let server = Http.SecurityServer(Uri($"https://server.test/{key}/xroad"))
+        read http server refresh
+    let getList = list "EE"
+    let pending = Task.Run(fun () -> getList refreshFirst)
     try
         Assert.True(started.Wait(5000))
-        Assert.Equal("refreshed", getList true |> List.exactlyOne)
+        Assert.Equal(reply, getList (not refreshFirst))
+        if evict then
+            for n in 1..8 do list $"other{n}" false |> ignore
+        reply <- "afterEviction"
     finally
-        original.SetResult(response "old")
-    pending.GetAwaiter().GetResult() |> ignore
-    Assert.Equal("refreshed", getList false |> List.exactlyOne)
+        original.SetResult(response (if refreshFirst then "refreshed" else "old"))
+    let result = pending.GetAwaiter().GetResult()
+    if refreshFirst then Assert.Equal("refreshed", result)
+    Assert.Equal((if evict then "afterEviction" else "refreshed"), getList false)
 
 let private description = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="http://test.x-road.eu/">
     <types><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://test.x-road.eu/">
@@ -189,9 +365,17 @@ let private description = """<definitions xmlns="http://schemas.xmlsoap.org/wsdl
 let private personSchema = """<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
     <xs:complexType name="Person"/></xs:schema>"""
 
-let private schemaIncluding location =
+let private schemaWithIncludes requestOrder =
+    // The parser visits includes in reverse declaration order.
+    let includes =
+        requestOrder
+        |> List.rev
+        |> List.map (fun location -> $"""<xs:include schemaLocation="{location}"/>""")
+        |> String.concat ""
     $"""<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://types.x-road.eu/">
-        <xs:include schemaLocation="{location}"/></xs:schema>"""
+        {includes}</xs:schema>"""
+
+let private schemaIncluding location = schemaWithIncludes [location]
 
 let private wsdlWithSchema schema =
     $"""<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:service">
@@ -201,28 +385,21 @@ let private schemaReferences (location: string) =
     [ "xs:import", description.Replace("types.xsd", location)
       "xs:include", wsdlWithSchema (schemaIncluding location) ]
 
-let private assertRedacted (diagnostic: string) =
-    Assert.DoesNotContain("private-", diagnostic, StringComparison.OrdinalIgnoreCase)
-
-let private checkDiagnostic (operation: string) (reason: string) (diagnostic: string) =
-    Assert.Contains(operation, diagnostic)
-    Assert.Contains(reason, diagnostic)
-    assertRedacted diagnostic
-
 let private wsdlWithSchemaRedirect (destination: Uri) (request: Request) stream =
     match request.Path with
     | "/xroad" -> xml stream description
     | "/types.xsd" -> redirect stream destination.AbsoluteUri
     | _ -> failwith $"Unexpected {request.Path}"
 
-let private assertPerson root =
-    root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Person" |> ignore
+let private definedTypes root = root |> nested "DefinedTypes" |> nested "EuXRoadTypes"
+let private assertDefined name root = root |> definedTypes |> nested name |> ignore
+let private assertPerson root = assertDefined "Person" root
 
 let private generatePerson provider source =
     generateFromLocation provider source |> assertPerson
 
-let private generateInlineWithOrigins provider (origins: string) (input: string) =
-    apply provider "GenerateTypesFromString" [| input; "en"; ""; origins |]
+let private generateInlineWithOrigins provider origins input =
+    { fixture with Origins = origins }.Inline provider input
 
 let private generateInline provider = generateInlineWithOrigins provider ""
 
@@ -232,19 +409,21 @@ let private generateInlinePerson provider input =
 let private inlineDefinedTypes provider input =
     generateInline provider input |> nested "DefinedTypes"
 
-let private withLocalFiles (files: (string * string) list) test =
+let private withProjectSettings (settings: TypeProviderConfig) (files: (string * string) list) test =
     let folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"xroad {Guid.NewGuid()}"))
     try
         for name, text in files do
             let path = Path.Combine(folder.FullName, name)
             Directory.CreateDirectory(Path.GetDirectoryName(path)) |> ignore
             File.WriteAllText(path, text)
-        let settings = config()
         settings.ResolutionFolder <- folder.FullName
         use provider = new XRoadServiceProvider(settings)
-        test provider
+        test provider folder.FullName
     finally
         folder.Delete(true)
+
+let private withProject files test = withProjectSettings (config()) files test
+let private withLocalFiles files test = withProject files (fun provider _ -> test provider)
 
 let private withPersonSchema test =
     let path = Path.GetTempFileName()
@@ -254,6 +433,446 @@ let private withPersonSchema test =
         test provider path
     finally
         File.Delete(path)
+
+let descriptionSources = TheoryData<string>("WSDL", "getWsdl", "local", "inline")
+
+let private generateSource (generate: Generation) provider source (uri: Uri) input =
+    match source with
+    | "getWsdl" -> generate.Meta provider uri.AbsoluteUri
+    | "inline" -> generate.Inline provider input
+    | "WSDL" -> generate.Location provider uri.AbsoluteUri
+    | "WSDL file" | "local" -> generate.Location provider "service.wsdl"
+    | _ -> failwith $"Unexpected source {source}"
+
+let private generateDescription provider typeName source (uri: Uri) input origins refresh =
+    let generate = { fixture with Name = typeName; Origins = origins; Refresh = refresh; BaseUri = uri.AbsoluteUri }
+    generateSource generate provider source uri input
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private releasedType (provider: ITypeProvider) (generate: unit -> Type) =
+    let root = generate ()
+    assertPerson root
+    // The host can resolve the generated assembly before releasing this type.
+    Assert.Same(root, root.Assembly.GetType(root.FullName))
+    let bytes = provider.GetGeneratedAssemblyContents(root.Assembly)
+    Assert.NotEmpty(bytes)
+    Assert.False(File.Exists(root.Assembly.Location))
+    [WeakReference(root); WeakReference(bytes)]
+
+let private assertCollected (reference: WeakReference) =
+    // A discarded ConditionalWeakTable can need two finalizer passes to
+    // release its dependent handles while the host still holds their keys.
+    for _ in 1..3 do
+        if reference.IsAlive then
+            GC.Collect()
+            GC.WaitForPendingFinalizers()
+    Assert.False(reference.IsAlive)
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private releaseExploration provider server =
+    let services = exploreAliases provider server true
+    let selected = services "Agency (456)" "registry"
+    selected |> nested "lookup/v1" |> ignore
+    WeakReference(selected)
+
+[<Fact>]
+let ``The provider releases an exploration with an unexpanded alias`` () =
+    use server = new Server(fun request stream ->
+        xml stream (if request.Method = "GET" then aliases else methods))
+    use provider = new XRoadInstanceProvider(config())
+    let discarded = [for _ in 1..9 -> releaseExploration provider server]
+    discarded |> List.iter assertCollected
+    exploreAliases provider server false "Office (456)" "registry" |> nested "lookup/v1" |> ignore
+    Assert.Equal(18, server.Requests.Length)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``The provider releases evicted types and keeps live generated assemblies usable`` source =
+    let input = wsdlWithSchema personSchema
+    use server = new Server(serveDescription input)
+    withProject ["service.wsdl", input] (fun provider _ ->
+        let generate name = generateDescription provider name source server.Uri input "" false
+        let evicted = releasedType provider (fun () -> generate "First")
+        let live = generate "Second"
+        let assembly = live.Assembly
+        for n in 3..10 do generate $"Type{n}" |> assertPerson
+        evicted |> List.iter assertCollected
+        let retired = releasedType provider (fun () -> generate "Last")
+        for n in 1..8 do generateInline provider (input + String(' ', n)) |> assertPerson
+        retired |> List.iter assertCollected
+        assertPerson live
+        Assert.Same(assembly, live.Assembly)
+        match provider.TargetContext.TryBindAssemblyNameToTarget(assembly.GetName()) with
+        | Choice1Of2 target -> Assert.Same(assembly, target)
+        | Choice2Of2 error -> raise error
+        let original = provider.TargetContext.ConvertTargetTypeToSource(live)
+        Assert.Same(live, provider.TargetContext.ConvertSourceTypeToTarget(original)))
+
+[<Fact>]
+let ``Concurrent compiler requests can read the same generated assembly after eviction`` () =
+    use provider = new XRoadServiceProvider(config())
+    let input = wsdlWithSchema personSchema
+    let assembly = (generateInline provider input).Assembly
+    for n in 1..8 do { fixture with Name = $"Type{n}" }.Inline provider input |> assertPerson
+    let contents () = (provider :> ITypeProvider).GetGeneratedAssemblyContents(assembly)
+    use start = new ManualResetEventSlim()
+    let readers = Array.init 4 (fun _ -> Task.Run(fun () -> start.Wait(); contents ()))
+    start.Set()
+    let results = Task.WhenAll(readers).GetAwaiter().GetResult()
+    Assert.NotEmpty(results[0])
+    for bytes in results do Assert.Equal<byte>(results[0], bytes)
+    Assert.Equal<byte>(results[0], contents ())
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private hostedType (generate: unit -> Type) =
+    let first = generate ()
+    first.Assembly.GetType(first.FullName, true)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``Hosted execution can still resolve a live CLR type after a refresh`` source =
+    let settings = config()
+    settings.IsHostedExecution <- true
+    let mutable schema = personSchema
+    use types = new Server(fun _ stream -> xml stream schema)
+    let input = description.Replace("types.xsd", types.Uri.AbsoluteUri)
+    use server = new Server(serveDescription input)
+    withProjectSettings settings ["service.wsdl", input] (fun provider _ ->
+        let generate () = generateDescription provider "HostedOriginal" source server.Uri input (types.Uri.GetLeftPart(UriPartial.Authority)) true
+        let actual = hostedType generate
+        schema <- personSchema.Replace("Person", "Worker")
+        let second = generate ()
+        assertDefined "Worker" second
+        Assert.NotSame(actual.Assembly, second.Assembly)
+        GC.Collect()
+        GC.WaitForPendingFinalizers()
+        GC.Collect()
+        assertPerson actual
+        let original = provider.TargetContext.ConvertTargetTypeToSource(actual)
+        let translated = provider.TargetContext.ConvertSourceTypeToTarget(original)
+        Assert.Same(actual.Assembly, translated.Assembly)
+        match provider.TargetContext.TryBindAssemblyNameToTarget(actual.Assembly.GetName()) with
+        | Choice1Of2 target -> Assert.Same(translated, target.GetType(actual.FullName))
+        | Choice2Of2 error -> raise error
+        Assert.NotEmpty((provider :> ITypeProvider).GetGeneratedAssemblyContents(actual.Assembly)))
+    Assert.Equal(2, types.Requests.Length)
+
+[<Runtime.CompilerServices.MethodImpl(Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private releasedImage (provider: ITypeProvider) (generate: unit -> Type) =
+    let assembly = (generate ()).Assembly
+    let image = provider.GetGeneratedAssemblyContents(assembly)
+    use digest = SHA256.Create()
+    assembly, WeakReference(image), digest.ComputeHash(image)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``Hosted execution reuses identical loaded contracts and releases their image buffers`` source =
+    let settings = config()
+    settings.IsHostedExecution <- true
+    let input = wsdlWithSchema (personSchema.Replace("""name="Person"/>""", """name="Person">
+        <xs:sequence><xs:element name="Name" type="xs:string"/></xs:sequence></xs:complexType>"""))
+    use server = new Server(serveDescription input)
+    withProjectSettings settings ["service.wsdl", input] (fun provider _ ->
+        let generate name refresh = generateDescription provider name source server.Uri input "" refresh
+        let first, image, expected = releasedImage provider (fun () -> generate "First" false)
+        let next = generate "First" true
+        Assert.Same(first, next.Assembly)
+        assertCollected image
+        for n in 1..8 do generate $"Type{n}" false |> assertPerson
+        Assert.Same(first, (generate "First" false).Assembly)
+        for n in 1..8 do generateInline provider (input + String(' ', n)) |> assertPerson
+        Assert.Same(first, (generate "First" false).Assembly)
+        let location =
+            match provider.TargetContext.TryBindAssemblyNameToTarget(first.GetName()) with
+            | Choice1Of2 target -> target.Location
+            | Choice2Of2 error -> raise error
+        let otherFile = Encoding.UTF8.GetBytes("another application's file")
+        do
+            use stream = new FileStream(location, FileMode.CreateNew, FileAccess.Write)
+            stream.Write(otherFile, 0, otherFile.Length)
+        try
+            use digest = SHA256.Create()
+            let regenerated = (provider :> ITypeProvider).GetGeneratedAssemblyContents(first)
+            Assert.Equal<byte>(expected, digest.ComputeHash(regenerated))
+            Assert.Equal<byte>(otherFile, File.ReadAllBytes(location))
+        finally
+            File.Delete(location))
+    Assert.Equal((if source = "WSDL" || source = "getWsdl" then 3 else 0), server.Requests.Length)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Disposal releases cached images while the host retains the assembly`` hosted =
+    let settings = config()
+    settings.IsHostedExecution <- hosted
+    let provider = new XRoadServiceProvider(settings) :> ITypeProvider
+    let assembly, image, _ =
+        try releasedImage provider (fun () -> generateInline provider (wsdlWithSchema personSchema))
+        finally provider.Dispose()
+    assertCollected image
+    Assert.Throws<ObjectDisposedException>(fun () -> provider.GetGeneratedAssemblyContents(assembly) |> ignore) |> ignore
+    GC.KeepAlive(assembly)
+    GC.KeepAlive(provider)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``ForceRefresh reloads the service description and shared schemas once per generation`` source =
+    let mutable version = "One"
+    use server = new Server(fun request stream ->
+        match request.Path with
+        | "/xroad" ->
+            let wsdl = description.Replace("</xs:schema>", $"<xs:complexType name=\"Root{version}\"/></xs:schema>")
+            serveDescription wsdl request stream
+        | "/types.xsd" ->
+            xml stream (schemaWithIncludes ["person.xsd"; "alias.xsd"])
+        | "/alias.xsd" -> redirect stream "/person.xsd"
+        | "/person.xsd" -> xml stream (personSchema.Replace("Person", "Person" + version))
+        | _ -> failwith $"Unexpected {request.Path}")
+    let remote = source = "WSDL" || source = "getWsdl"
+    let origins = if remote then "" else server.Uri.GetLeftPart(UriPartial.Authority)
+    let input = description.Replace("types.xsd", Uri(server.Uri, "/types.xsd").AbsoluteUri)
+    withLocalFiles ["service.wsdl", input] (fun provider ->
+        let generate name refresh expected =
+            let root = generateDescription provider name source server.Uri input origins refresh
+            Assert.Equal(name, root.Name)
+            let types = nested "DefinedTypes" root
+            if remote then types |> nested "EuXRoadTest" |> nested ("Root" + expected) |> ignore
+            types |> nested "EuXRoadTypes" |> nested ("Person" + expected) |> ignore
+        generate "First" false "One"
+        version <- "Two"
+        generate "Second" false "One"
+        generate "First" true "Two"
+        version <- "Three"
+        generate "First" true "Three"
+        generate "Second" false "Three")
+    let paths = server.Requests |> Array.countBy _.Path |> Map.ofArray
+    Assert.Equal((if remote then 3 else 0), paths.TryFind("/xroad") |> Option.defaultValue 0)
+    for path in ["/types.xsd"; "/alias.xsd"; "/person.xsd"] do
+        Assert.Equal(3, paths[path])
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``An overlapping generation cannot hide a refresh or restore an evicted description`` source =
+    for refreshFirst in [false; true] do
+        use started = new ManualResetEventSlim()
+        use release = new ManualResetEventSlim()
+        let schema name = personSchema.Replace("Person", name)
+        use slow = new Server(fun _ stream ->
+            started.Set()
+            Assert.True(release.Wait(8000))
+            xml stream (schema (if refreshFirst then "Fresh" else "Old")))
+        let mutable reply = if refreshFirst then "Ordinary" else "Fresh"
+        use types = new Server(fun _ stream ->
+            if started.IsSet then xml stream (schema reply)
+            else redirect stream slow.Uri.AbsoluteUri)
+        let input = description.Replace("types.xsd", types.Uri.AbsoluteUri)
+        let origins = $"http://{types.Uri.Authority},http://{slow.Uri.Authority}"
+        use server = new Server(serveDescription input)
+        withProject ["service.wsdl", input] (fun provider _ ->
+            let generate = generateDescription provider "Fixture" source server.Uri input origins
+            let pending = Task.Run(fun () -> generate refreshFirst)
+            try
+                Assert.True(started.Wait(5000))
+                generate (not refreshFirst) |> assertDefined reply
+                if not refreshFirst then
+                    for n in 1..8 do generateInline provider (wsdlWithSchema (schema $"Other{n}")) |> ignore
+                reply <- "AfterEviction"
+            finally
+                release.Set()
+            let result = pending.GetAwaiter().GetResult()
+            if refreshFirst then assertDefined "Fresh" result
+            generate false |> assertDefined (if refreshFirst then "Fresh" else "AfterEviction"))
+        Assert.Equal((if refreshFirst then 2 else 3), types.Requests.Length)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``A cached schema redirect cannot grant access after its destination loses permission`` source =
+    use destination = new Server(fun _ stream -> xml stream personSchema)
+    use redirector = new Server(fun _ stream -> redirect stream (destination.Uri.AbsoluteUri + "?token=private-token"))
+    let input = description.Replace("types.xsd", redirector.Uri.AbsoluteUri)
+    use server = new Server(serveDescription input)
+    let first = redirector.Uri.GetLeftPart(UriPartial.Authority)
+    let second = destination.Uri.GetLeftPart(UriPartial.Authority)
+    withLocalFiles ["service.wsdl", input] (fun provider ->
+        let generate origins refresh = generateDescription provider "Fixture" source server.Uri input origins refresh
+        generate $"{first},{second}" false |> assertPerson
+        generate $"{second}, {first}, {second}" false |> assertPerson
+        for refresh in [false; true] do
+            let error = Assert.Throws<InvalidOperationException>(fun () -> generate first refresh |> ignore)
+            checkDiagnostic "redirect" "permitted origins" (error.ToString()))
+    Assert.Equal(3, redirector.Requests.Length)
+    Assert.Single(destination.Requests) |> ignore
+
+[<Fact>]
+let ``A cached getWsdl attachment respects the client, service, schema base and generation options`` () =
+    let mutable name = "Person"
+    use server = new Server(fun request stream ->
+        if request.Method = "POST" then
+            let contentType, body = wsdlResponse description
+            respond stream contentType body
+        else xml stream (personSchema.Replace("Person", name)))
+    use provider = new XRoadServiceProvider(config())
+    let generate (clientId: string) (service: string) (folder: string) (language: string) (filter: string) expected =
+        let baseUri = Uri(server.Uri, folder).AbsoluteUri
+        { fixture with Client = clientId; Service = service; Language = language; Filter = filter; BaseUri = baseUri }
+            .Meta provider server.Uri.AbsoluteUri
+        |> assertDefined expected
+    let initial = generate (client.ToString()) lookup
+    initial "/old/" "en" "" "Person"
+    name <- "Changed"
+    generate "MEMBER:EE/GOV/123" lookup "/old/" "en" "" "Changed"
+    generate (client.ToString()) (lookup.Replace("v1", "v2")) "/old/" "en" "" "Changed"
+    initial "/new/" "en" "" "Changed"
+    initial "/old/" "et" "" "Changed"
+    initial "/old/" "en" "lookup" "Changed"
+    initial "/old/" "en" "" "Person"
+    Assert.Equal(12, server.Requests.Length)
+    Assert.Equal("/new/types.xsd", server.Requests[7].Path)
+    for missing in [""; " "] do
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            generateUsingMetaService provider missing server.Uri |> ignore)
+        Assert.Contains("SchemaBaseUri", error.Message)
+    Assert.Equal(6, server.Requests |> Array.filter (fun r -> r.Method = "GET") |> Array.length)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``A failed schema refresh reports the failure and the next refresh retries the download`` source =
+    let mutable schema = personSchema
+    use types = new Server(fun _ stream -> xml stream schema)
+    let input = description.Replace("types.xsd", types.Uri.AbsoluteUri)
+    let origins = types.Uri.GetLeftPart(UriPartial.Authority)
+    use server = new Server(serveDescription input)
+    withLocalFiles ["service.wsdl", input] (fun provider ->
+        let generate = generateDescription provider "Fixture" source server.Uri input origins
+        generate false |> assertPerson
+        schema <- "<private-body>"
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generate true |> ignore)
+        checkDiagnostic "XML schema" "invalid XML" (error.ToString())
+        schema <- personSchema.Replace("Person", "Company")
+        for refresh in [true; false] do
+            generate refresh |> assertDefined "Company")
+    Assert.Equal(3, types.Requests.Length)
+
+[<Theory>]
+[<MemberData(nameof descriptionSources)>]
+let ``Failed assembly generation lets the next name read a repaired remote schema`` source =
+    let collision = personSchema.Replace("""name="Person"/>""", """name="A-B"/><xs:complexType name="A_B"/>""")
+    for hosted in [false; true] do
+        let mutable schema = collision
+        use types = new Server(fun _ stream -> xml stream schema)
+        let input = description.Replace("types.xsd", types.Uri.AbsoluteUri)
+        let origins = types.Uri.GetLeftPart(UriPartial.Authority)
+        use server = new Server(serveDescription input)
+        let settings = config()
+        settings.IsHostedExecution <- hosted
+        withProjectSettings settings ["service.wsdl", input] (fun provider _ ->
+            let generate name refresh = generateDescription provider name source server.Uri input origins refresh
+            let emit (root: Type) = (provider :> ITypeProvider).GetGeneratedAssemblyContents(root.Assembly) |> ignore
+            let fails action =
+                let error = Assert.ThrowsAny<Exception>(Action action)
+                Assert.Contains("A_B", error.ToString())
+            fails (fun () -> generate "First" false |> emit)
+            schema <- personSchema
+            generate "Second" false |> assertPerson
+            schema <- collision
+            fails (fun () -> generate "Second" true |> emit)
+            schema <- personSchema.Replace("Person", "Worker")
+            generate "Second" false |> assertDefined "Worker"
+            if not hosted then
+                schema <- collision
+                let delayed = generate "Delayed" true
+                schema <- personSchema
+                generate "Latest" true |> emit
+                fails (fun () -> emit delayed)
+                generate "Latest" false |> assertPerson)
+        Assert.Equal((if hosted then 4 else 6), types.Requests.Length)
+
+let localSources = TheoryData<string>("WSDL file", "local", "inline", "getWsdl")
+
+let private generateLocal source provider folder input (server: Server) origins name =
+    let generation = { fixture with Name = name; Origins = origins; BaseUri = Uri(Path.Combine(folder, "service.wsdl")).AbsoluteUri }
+    generateSource generation provider source server.Uri input |> definedTypes
+
+[<Theory>]
+[<MemberData(nameof localSources)>]
+let ``Generating a different type reads the current local WSDL and schema files`` source =
+    let root = source = "WSDL file"
+    let input = if root then wsdlWithSchema personSchema else description
+    use server = new Server(serveDescription input)
+    withProject ["service.wsdl", input; "types.xsd", schemaIncluding "person.xsd"; "person.xsd", personSchema] (fun provider folder ->
+        let generate name expected = generateLocal source provider folder input server "" name |> nested expected |> ignore
+        generate "First" "Person"
+        let path, text = if root then "service.wsdl", input else "person.xsd", personSchema
+        let file = Path.Combine(folder, path)
+        let timestamp = File.GetLastWriteTimeUtc(file)
+        File.WriteAllText(file, text.Replace("Person", "Worker"))
+        File.SetLastWriteTimeUtc(file, timestamp)
+        generate "Second" "Worker"
+        generate "First" "Worker"
+        File.Delete(file)
+        let error = Assert.Throws<InvalidOperationException>(fun () -> generate "Second" "Worker")
+        checkDiagnostic path "cannot read local file" (error.ToString())
+        File.WriteAllText(file, text)
+        generate "Second" "Person")
+
+[<Theory>]
+[<MemberData(nameof localSources)>]
+let ``An overlapping load cannot replace a generation that read an edited local file`` source =
+    use first = new ManualResetEventSlim()
+    use second = new ManualResetEventSlim()
+    use releaseFirst = new ManualResetEventSlim()
+    use releaseSecond = new ManualResetEventSlim()
+    let hold (started: ManualResetEventSlim) (release: ManualResetEventSlim) name _ stream =
+        started.Set()
+        Assert.True(release.Wait(8000))
+        xml stream (personSchema.Replace("Person", name))
+    use old = new Server(hold first releaseFirst "Person")
+    use current = new Server(hold second releaseSecond "Worker")
+    let origins = $"http://{old.Uri.Authority},http://{current.Uri.Authority}"
+    let localRoot = source = "WSDL file"
+    let file = if localRoot then "service.wsdl" else "types.xsd"
+    let contents (uri: Uri) =
+        if localRoot then description.Replace("types.xsd", uri.AbsoluteUri)
+        else schemaIncluding uri.AbsoluteUri
+    use server = new Server(serveDescription description)
+    withProject ["service.wsdl", description; file, contents old.Uri] (fun provider folder ->
+        let generate = generateLocal source provider folder description server origins
+        let pending = Task.Run(fun () -> generate "First")
+        try
+            Assert.True(first.Wait(5000))
+            File.WriteAllText(Path.Combine(folder, file), contents current.Uri)
+            let edited = Task.Run(fun () -> generate "Second")
+            Assert.True(second.Wait(5000))
+            releaseFirst.Set()
+            pending.GetAwaiter().GetResult() |> nested "Person" |> ignore
+            releaseSecond.Set()
+            edited.GetAwaiter().GetResult() |> nested "Worker" |> ignore
+            generate "Second" |> nested "Worker" |> ignore
+        finally
+            releaseFirst.Set()
+            releaseSecond.Set())
+    Assert.Single(old.Requests) |> ignore
+    Assert.Single(current.Requests) |> ignore
+
+[<Theory>]
+[<InlineData("local")>]
+[<InlineData("inline")>]
+let ``A cached description cannot supply schemas from a previous compiler resolution folder`` source =
+    let settings = config()
+    use provider = new XRoadServiceProvider(settings)
+    let root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"xroad {Guid.NewGuid()}"))
+    try
+        for name in ["Person"; "Company"] do
+            let folder = root.CreateSubdirectory(name).FullName
+            File.WriteAllText(Path.Combine(folder, "service.wsdl"), description)
+            File.WriteAllText(Path.Combine(folder, "types.xsd"), personSchema.Replace("Person", name))
+            settings.ResolutionFolder <- folder
+            let generated =
+                if source = "local" then generateFromLocation provider "service.wsdl"
+                else generateInline provider description
+            generated |> assertDefined name
+    finally
+        root.Delete(true)
 
 [<Fact>]
 let ``A relative WSDL starts in the compiler resolution folder and each schema uses its containing file`` () =
@@ -412,6 +1031,62 @@ let private withRecordedRequests (expected: string list) respondTo check =
 let private xmlResponse (body: string) =
     new HttpResponseMessage(Content = new StringContent(body, Encoding.UTF8, "text/xml"))
 
+let private redirectResponse location =
+    let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
+    response.Headers.Location <- Uri(location, UriKind.Absolute)
+    response
+
+[<Theory>]
+[<InlineData("types%7Cperson.xsd", "types%7cperson.xsd", true)>]
+[<InlineData("types%2Fperson.xsd", "types%2fperson.xsd", true)>]
+[<InlineData("types.xsd?tags=ab%7Ccd", "types.xsd?tags=ab%7ccd", true)>]
+[<InlineData("types%2Fperson.xsd", "types/person.xsd", false)>]
+[<InlineData("types%7Cperson.xsd", "types%7cPerson.xsd", false)>]
+[<InlineData("types.xsd?tags=ab%7Ccd", "types.xsd?tags=ab%7cCd", false)>]
+let ``Only the hex digits in path and query escapes ignore case`` (first: string, second: string, equivalent: bool) =
+    let server = Uri("https://example.test/service.wsdl")
+    for viaRedirect in [false; true] do
+        let alias = if viaRedirect then "alias.xsd" else second
+        let schema = schemaWithIncludes [first; alias]
+        let mutable downloads = 0
+        let response = function
+            | "/alias.xsd" -> redirectResponse (Uri(server, second).AbsoluteUri)
+            | _ ->
+                downloads <- downloads + 1
+                xmlResponse (if downloads = 1 then personSchema else personSchema.Replace("Person", "Worker"))
+        let expected = [
+            Uri(server, first).AbsolutePath
+            if viaRedirect then "/alias.xsd"
+            if not equivalent then Uri(server, second).AbsolutePath
+        ]
+        withRecordedRequests expected response (fun http ->
+            let result = Schema.ProducerDescription.Load(http, XDocument.Parse(wsdlWithSchema schema), options "", securityServerUri = server, schemaBaseUri = server)
+            let types = result.TypeSchemas["http://types.x-road.eu/"].Types
+            Assert.Equal((if equivalent then 1 else 2), types.Count))
+
+[<Theory>]
+[<InlineData(false, false)>]
+[<InlineData(true, false)>]
+[<InlineData(true, true)>]
+let ``Unicode and Punycode includes share one schema download per generation`` (viaRedirect, aliasFirst) =
+    let unicode = "https://bücher.example/person.xsd"
+    let ascii = "https://xn--bcher-kva.example/person.xsd"
+    let alias = if viaRedirect then "alias.xsd" else ascii
+    let first, second = if aliasFirst then alias, unicode else unicode, alias
+    let schema = schemaWithIncludes [first; second]
+    let source = Uri("https://xn--bcher-kva.example/service.wsdl")
+    let response = function
+        | "/service.wsdl" -> xmlResponse (wsdlWithSchema schema)
+        | "/alias.xsd" -> redirectResponse ascii
+        | _ -> xmlResponse personSchema
+    let expected = ["/service.wsdl"; if aliasFirst then "/alias.xsd"
+                    "/person.xsd"; if viaRedirect && not aliasFirst then "/alias.xsd"]
+    withRecordedRequests (expected @ expected) response (fun http ->
+        for _ in 1..2 do
+            let result = Schema.ProducerDescription.Load(http, source, options "")
+            let ns = "http://types.x-road.eu/"
+            Assert.True(result.TypeSchemas[ns].Types.ContainsKey(XName.Get("Person", ns))))
+
 [<Theory>]
 [<MemberData(nameof resolvedHostOrigins)>]
 let ``Original WSDL and security server addresses validate the host before sending`` (origin: string, accepted: bool) =
@@ -430,7 +1105,7 @@ let ``Original WSDL and security server addresses validate the host before sendi
         let server = Http.SecurityServer(address "/xroad")
         check (fun () -> http.ListClients server "EE" false |> ignore)
         check (fun () -> http.ListCentralServices server "EE" false |> ignore)
-        check (fun () -> http.ListMethods (Http.SecurityServer(address "/listMethods")) client producer |> ignore)
+        check (fun () -> http.ListMethods (Http.SecurityServer(address "/listMethods")) client producer false |> ignore)
         check (fun () -> http.GetWsdl (Http.SecurityServer(address "/getWsdl")) client (XRoadServiceIdentifier(producer, "lookup")) |> ignore))
 
 [<Theory>]
@@ -443,10 +1118,7 @@ let ``Imports, includes and redirects validate the target host before sending`` 
             checkHost accepted "Invalid HTTP host" (fun () ->
                 Schema.ProducerDescription.Load(http, XDocument.Parse(input), options "", securityServerUri = source) |> ignore))
     let redirectToSchema = function
-        | "/service.wsdl" ->
-            let response = new HttpResponseMessage(HttpStatusCode.TemporaryRedirect)
-            response.Headers.Location <- Uri(target)
-            response
+        | "/service.wsdl" -> redirectResponse target
         | _ -> xmlResponse personSchema
     let expected = if accepted then [ "/service.wsdl"; "/types.xsd" ] else [ "/service.wsdl" ]
     withRecordedRequests expected redirectToSchema (fun http ->
@@ -763,7 +1435,7 @@ let ``A second redirect cannot send a meta service POST to a different port`` (o
             generateUsingMetaServiceWithOrigins provider origins "" server.Uri |> ignore
         | "listMethods" ->
             use http = new Http.Client()
-            http.ListMethods (Http.SecurityServer server.Uri) client producer |> ignore
+            http.ListMethods (Http.SecurityServer server.Uri) client producer false |> ignore
         | _ -> failwith $"Unexpected operation {operation}")
     Assert.Empty(forbidden.Requests)
     Assert.Equal(2, server.Requests.Length)
@@ -865,6 +1537,22 @@ let ``Discovery isolates both cached lists and delayed meta service calls by cer
         checkDiscoveryRejection provider value server.Uri
     explore (withColons (digest.ToLowerInvariant())) |> ignore
     services |> nested "lookup/v1" |> ignore
+    Assert.Equal<string>([ "GET"; "GET"; "POST" ], server.Requests |> Array.map _.Method)
+
+[<Fact>]
+let ``A cached listMethods response cannot bypass the original exploration's certificate policy`` () =
+    use first = certificate ()
+    use second = certificate ()
+    use server = new Server((fun request stream ->
+        xml stream (if request.Method = "GET" then clients else methods)), first, second)
+    use provider = new XRoadInstanceProvider(config())
+    let services cert =
+        instanceWithCertificate provider (fingerprint cert) server.Uri
+        |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+        |> nested "Subsystems" |> nested "registry" |> nested "Services"
+    let pending = services first
+    services second |> nested "lookup/v1" |> ignore
+    pending |> literal "<Note>" |> checkDiagnostic "listMethods" "TLS certificate"
     Assert.Equal<string>([ "GET"; "GET"; "POST" ], server.Requests |> Array.map _.Method)
 
 [<Fact>]
@@ -1082,7 +1770,7 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
     let securityServer = Http.SecurityServer server.Uri
     rejected "listClients" (fun () -> http.ListClients securityServer "EE" false |> ignore)
     rejected "listCentralServices" (fun () -> http.ListCentralServices securityServer "EE" false |> ignore)
-    rejected "listMethods" (fun () -> http.ListMethods securityServer client producer |> ignore)
+    rejected "listMethods" (fun () -> http.ListMethods securityServer client producer false |> ignore)
     rejected "WSDL" (fun () -> Schema.ProducerDescription.Load(http, server.Uri, options "") |> ignore)
     use provider = new XRoadServiceProvider(config())
     use wsdl = new Server(wsdlWithSchemaRedirect server.Uri)
@@ -1450,8 +2138,121 @@ let ``Providers reject credentials before contacting a security server, WSDL or 
         checkDiagnostic "XML schema" "credentials" (error.ToString())
     Assert.Empty(forbidden.Requests)
 
+[<Fact>]
+let ``Cached metadata cannot authorize a rewritten host or an address with credentials`` () =
+    use server = new Server(fun request stream ->
+        match request.Path with
+        | "/listClients?xRoadInstance=EE" -> xml stream clients
+        | "/listCentralServices?xRoadInstance=EE" -> xml stream central
+        | _ -> serveDescription (wsdlWithSchema personSchema) request stream)
+    use discovery = new XRoadInstanceProvider(config())
+    use services = new XRoadServiceProvider(config())
+    let explore (address: string) = apply discovery "LoadXRoadInstance" [| address; client.ToString(); false; "" |]
+    let meta = fixture.Meta services
+    let valid = server.Uri.AbsoluteUri
+    let root = explore valid
+    root |> nested "Producers" |> nested "GOV" |> ignore
+    root |> nested "CentralServices" |> nested "lookupPerson" |> ignore
+    generatePerson services valid
+    meta valid |> assertPerson
+    for address, reason in [valid.Replace("127.0.0.1", "127.1"), "host"
+                            valid.Replace("127.0.0.1", "private-user@127.0.0.1"), "credentials"] do
+        let rejected (diagnostic: string) =
+            Assert.Contains(reason, diagnostic)
+            assertRedacted diagnostic
+        let invalid = explore address
+        for group in ["Producers"; "CentralServices"] do
+            invalid |> nested group |> literal "<Note>" |> rejected
+        for generate in [generateFromLocation services; meta] do
+            let error = Assert.Throws<InvalidOperationException>(fun () -> generate address |> ignore)
+            rejected (error.ToString())
+    Assert.Equal(4, server.Requests.Length)
+
 let providerDownloads =
     TheoryData<string>("listClients", "listCentralServices", "listMethods", "getWsdl", "WSDL", "XML schema")
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``Equivalent URL spellings cannot repeat a request in a redirect cycle`` (operation: string) =
+    let discovery = operation = "listClients" || operation = "listCentralServices"
+    let path = if discovery then "/" + operation else "/xroad"
+    let query = if discovery then "?xRoadInstance=EE" else ""
+    for original, alias in [ "https://bücher.example", "https://xn--bcher-kva.example"
+                             "https://example.test/a%7Cb", "https://example.test/a%7cb"
+                             "https://example.test/a%2Fb", "https://example.test/a%2fb" ] do
+        let server = Http.SecurityServer(Uri(original + "/xroad"))
+        let reply _ = redirectResponse (alias + path + query)
+        withRecordedRequests [Uri(original + path).AbsolutePath] reply (fun http ->
+            let error = Assert.ThrowsAny<Exception>(fun () ->
+                match operation with
+                | "listClients" -> http.ListClients server "EE" true |> ignore
+                | "listCentralServices" -> http.ListCentralServices server "EE" true |> ignore
+                | "listMethods" -> http.ListMethods server client producer true |> ignore
+                | "getWsdl" -> http.GetWsdl server client (XRoadServiceIdentifier(producer, "lookup")) |> ignore
+                | "WSDL" | "XML schema" -> http.LoadDocument operation server.Uri |> ignore
+                | _ -> failwith $"Unexpected operation {operation}")
+            Assert.Contains("redirect cycle", error.ToString()))
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``An unsuccessful download can be retried and reuse ends at eviction or disposal`` (operation: string) =
+    let mutable version = ""
+    let discovery = operation.StartsWith("list", StringComparison.Ordinal)
+    let newProvider () : ITypeProvider =
+        if discovery then upcast new XRoadInstanceProvider(config())
+        else upcast new XRoadServiceProvider(config())
+    use server = new Server(fun request stream ->
+        if operation = "listMethods" && request.Method = "GET" then xml stream clients
+        elif version = "" then write stream "HTTP/1.1 503 private-error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        else
+            let schema = personSchema.Replace("Person", version)
+            match operation with
+            | "listClients" -> xml stream (clients.Replace("Agency", version))
+            | "listCentralServices" -> xml stream (central.Replace("lookupPerson", version))
+            | "listMethods" -> xml stream (listMethodsResponse "" version)
+            | "getWsdl" ->
+                let contentType, body = wsdlResponse (wsdlWithSchema schema)
+                respond stream contentType body
+            | "WSDL" -> xml stream (wsdlWithSchema schema)
+            | "XML schema" -> xml stream schema
+            | _ -> failwith $"Unexpected operation {operation}")
+    let load provider index =
+        let address = Uri(server.Uri, $"/{index}/xroad")
+        match operation with
+        | "listClients" -> instance provider address |> nested "Producers"
+        | "listCentralServices" -> instance provider address |> nested "CentralServices"
+        | "listMethods" ->
+            instance provider address |> nested "Producers" |> nested "GOV" |> nested "Agency (456)" |> nested "Services"
+        | "getWsdl" -> generateUsingMetaService provider "" address
+        | "WSDL" -> generateFromLocation provider address.AbsoluteUri
+        | "XML schema" ->
+            let input = description.Replace("types.xsd", address.AbsoluteUri)
+            generateInlineWithOrigins provider (address.GetLeftPart(UriPartial.Authority)) input
+        | _ -> failwith $"Unexpected operation {operation}"
+    let expect provider index expected =
+        let root = load provider index
+        match operation with
+        | "listClients" -> root |> nested "GOV" |> nested $"{expected} (456)" |> ignore
+        | "listCentralServices" -> root |> nested expected |> ignore
+        | "listMethods" -> root |> nested $"lookup/{expected}" |> ignore
+        | _ -> root |> assertDefined expected
+    do
+        use provider = newProvider ()
+        let diagnostic =
+            if discovery then load provider 0 |> literal "<Note>"
+            else (Assert.ThrowsAny<Exception>(fun () -> load provider 0 |> ignore)).ToString()
+        checkDiagnostic operation "HTTP 503" diagnostic
+        version <- "Original"
+        expect provider 0 "Original"
+        version <- "Changed"
+        expect provider 0 "Original"
+        for index in 1..8 do expect provider index "Changed"
+        expect provider 0 "Changed"
+    version <- "Latest"
+    use next = newProvider ()
+    expect next 0 "Latest"
+    let requests = server.Requests |> Array.filter (fun r -> operation <> "listMethods" || r.Method = "POST")
+    Assert.Equal(12, requests.Length)
 
 let private checkDownloadFailure operation (reason: string) reply =
     let path = "/private-session/xroad?token=private-token"
@@ -1554,7 +2355,7 @@ let encodedWsdlResponses = SoapServer.encodedWsdlResponses
 let ``Generation preserves type names in encoded getWsdl attachments`` (_encoding: string, contentType: string, body: byte[], _expected: string) =
     use provider = new XRoadServiceProvider(config())
     let root, _ = reply contentType body (generateUsingMetaService provider "")
-    root |> nested "DefinedTypes" |> nested "EuXRoadTypes" |> nested "Tõnu" |> ignore
+    root |> assertDefined "Tõnu"
 
 let invalidWsdlEncodings = SoapServer.invalidWsdlEncodings
 

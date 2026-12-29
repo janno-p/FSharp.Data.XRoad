@@ -1,0 +1,2 @@
+# A unified diff marks an empty context line with a single space.
+FSharp.TypeProviders.SDK.patch whitespace=-blank-at-eol,cr-at-eol

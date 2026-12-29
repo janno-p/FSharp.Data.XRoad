@@ -1045,6 +1045,10 @@ type internal GenerationOptions =
       AllowedSchemaOrigins: Set<Http.Origin>
       TrustedCertificate: Http.TrustedCertificate option }
 
+    member this.DocumentLoader(http: Http.Client, source, localInputs) =
+        http.CreateDocumentLoader(?source = source, allowedSchemaOrigins = this.AllowedSchemaOrigins,
+                                  ?certificate = this.TrustedCertificate, ?localInputs = localInputs)
+
 /// Combines operations and types documented in producer definitions.
 type internal ProducerDescription =
     { LanguageCode: string
@@ -1059,18 +1063,18 @@ type internal ProducerDescription =
               Services = definitions |> parseServices options.LanguageCode options.OperationFilter
               TypeSchemas = definitions |> Parser.parseSchema loadDocument location }
 
-    static member Load(http: Http.Client, uri: Uri, options: GenerationOptions) =
-        let loadDocument = http.CreateDocumentLoader(source = uri, allowedSchemaOrigins = options.AllowedSchemaOrigins, ?certificate = options.TrustedCertificate)
+    static member Load(http: Http.Client, uri: Uri, options: GenerationOptions, ?localInputs: Http.LocalInputs) =
+        let loadDocument = options.DocumentLoader(http, Some uri, localInputs)
         let effectiveUri, document = loadDocument "WSDL" uri
         let location = Parser.DocumentLocation.FromUri(effectiveUri)
         ProducerDescription.Parse(loadDocument, document, location, options)
 
-    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, resolutionFolder: string) =
+    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, resolutionFolder: string, ?localInputs: Http.LocalInputs) =
         let location = Parser.DocumentLocation.InlineWsdl resolutionFolder
-        let loadDocument = http.CreateDocumentLoader(allowedSchemaOrigins = options.AllowedSchemaOrigins)
+        let loadDocument = options.DocumentLoader(http, None, localInputs)
         ProducerDescription.Parse(loadDocument, document, location, options)
 
-    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, securityServerUri: Uri, ?schemaBaseUri: Uri) =
+    static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, securityServerUri: Uri, ?schemaBaseUri: Uri, ?localInputs: Http.LocalInputs) =
         let location = Parser.DocumentLocation.Attachment(securityServerUri, schemaBaseUri)
-        let loadDocument = http.CreateDocumentLoader(source = securityServerUri, allowedSchemaOrigins = options.AllowedSchemaOrigins, ?certificate = options.TrustedCertificate)
+        let loadDocument = options.DocumentLoader(http, Some securityServerUri, localInputs)
         ProducerDescription.Parse(loadDocument, document, location, options)

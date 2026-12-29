@@ -375,8 +375,11 @@ type ProvidedAssembly =
     /// Create a provided generated assembly
     new: assemblyName: AssemblyName * assemblyFileName:string -> ProvidedAssembly
 
-    /// Create a provided generated assembly using a temporary file as the interim assembly storage
+    /// Create a provided generated assembly with a unique location and emit its image in memory
     new: unit -> ProvidedAssembly
+
+    /// Notify the provider if the compiler cannot emit this assembly.
+    member internal OnCompilationFailure: (unit -> unit) with get, set
 
     /// Emit the given provided type definitions as part of the assembly
     /// and adjust the 'Assembly' property of all provided type definitions to return that

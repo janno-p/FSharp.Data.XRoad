@@ -154,13 +154,19 @@ let checkDowngrade context (source: Uri) (target: Uri) =
     if source.Scheme = "https" && target.Scheme = "http" then
         invalidOp $"{context}: refused an HTTPS downgrade to {origin target}."
 
+// Compare the validated IDN host and escaped request target. Normalize
+// only hex digits in percent escapes so e.g. %2f and / remain distinct.
+let private percentEscape = Text.RegularExpressions.Regex("%[0-9a-fA-F]{2}")
+let private requestKey (uri: Uri) =
+    originKey uri, percentEscape.Replace(uri.PathAndQuery, fun escape -> escape.Value.ToUpperInvariant())
+
 type private Redirects() =
-    let visited = HashSet<Uri>()
+    let visited = HashSet<Origin * string>()
 
     member _.IsInitial = visited.Count = 0
 
     member _.Visit(uri) =
-        if not (visited.Add(uri)) then invalidOp "Detected a redirect cycle."
+        if not (visited.Add(requestKey uri)) then invalidOp "Detected a redirect cycle."
 
     member _.Target(uri: Uri, location: Uri) =
         if visited.Count > 5 then invalidOp "Too many redirects."
@@ -180,6 +186,27 @@ let private xmlSettings () =
 let private loadXml (stream: Stream) =
     use reader = XmlReader.Create(stream, xmlSettings ())
     XDocument.Load(reader, LoadOptions.SetLineInfo)
+
+/// A parsed description can be shared only while its local inputs still match.
+/// Hash the bytes the XML reader consumes, including nested schemas.
+type LocalInputs() =
+    let files = ResizeArray<string * byte[]>()
+
+    member _.Read(path, stream: Stream) =
+        use digest = SHA256.Create()
+        use input = new CryptoStream(stream, digest, CryptoStreamMode.Read)
+        let document = loadXml input
+        files.Add(path, digest.Hash)
+        document
+
+    member _.IsCurrent =
+        files |> Seq.forall (fun (path, expected) ->
+            try
+                use stream = File.OpenRead(path)
+                use digest = SHA256.Create()
+                digest.ComputeHash(stream) = expected
+            // Reload through the original resolver for a safe, contextual error.
+            with :? IOException | :? UnauthorizedAccessException -> false)
 
 let private loadXmlText text =
     use content = new StringReader(text)
@@ -420,6 +447,80 @@ let private parseMethods (doc: XDocument) =
     )
     |> Seq.toList
 
+// Overlapping loads share this state until the last one finishes, even if
+// another key has evicted their result in the meantime.
+type private PendingLoads =
+    { mutable Count: int
+      mutable LastRefresh: int64 }
+
+/// Keep only successful results. Downloads run outside the lock so unrelated
+/// requests and disposal never wait for a slow server.
+type BoundedCache<'Key, 'Value when 'Key: equality>(capacity: int) =
+    let entries = Dictionary<'Key, int64 * 'Value>()
+    let pending = Dictionary<'Key, PendingLoads>()
+    let mutable sequence = 0L
+    let mutable closed = false
+
+    member this.GetValidOrLoad key refresh isCurrent load =
+        let lookup =
+            lock entries (fun () ->
+                if closed then raise (ObjectDisposedException("provider"))
+                match entries.TryGetValue(key) with
+                | true, (_, value) when not refresh -> Choice1Of2 value
+                | _ ->
+                    let loads =
+                        match pending.TryGetValue(key) with
+                        | true, loads -> loads
+                        | _ ->
+                            let loads = { Count = 0; LastRefresh = 0L }
+                            pending.Add(key, loads)
+                            loads
+                    loads.Count <- loads.Count + 1
+                    sequence <- sequence + 1L
+                    let eligibleAfter = if refresh then sequence else loads.LastRefresh
+                    Choice2Of2 (loads, sequence, eligibleAfter))
+        match lookup with
+        | Choice1Of2 value ->
+            if isCurrent value then value
+            else this.GetValidOrLoad key true isCurrent load
+        | Choice2Of2 (loads, started, eligibleAfter) ->
+            try
+                let value = load ()
+                // A concurrent publication is also a cache hit. Validate it
+                // outside the lock and replace only the version we checked.
+                let rec publish invalidVersion =
+                    let concurrent =
+                        lock entries (fun () ->
+                            match entries.TryGetValue(key) with
+                            | true, (version, current) when not refresh && version <> invalidVersion ->
+                                Some (version, current)
+                            | _ when closed || loads.LastRefresh > eligibleAfter -> None
+                            | _ ->
+                                if refresh then loads.LastRefresh <- started
+                                if entries.Count >= capacity && not (entries.ContainsKey(key)) then
+                                    let oldest = entries |> Seq.minBy (fun entry -> fst entry.Value)
+                                    entries.Remove(oldest.Key) |> ignore
+                                entries[key] <- started, value
+                                None)
+                    match concurrent with
+                    | None -> value
+                    | Some (_, current) when isCurrent current -> current
+                    | Some (version, _) -> publish version
+                publish 0L
+            finally
+                lock entries (fun () ->
+                    loads.Count <- loads.Count - 1
+                    if loads.Count = 0 then pending.Remove(key) |> ignore)
+
+    member this.GetOrLoad key refresh load =
+        this.GetValidOrLoad key refresh (fun _ -> true) load
+
+    member _.Close() =
+        lock entries (fun () ->
+            closed <- true
+            pending.Clear()
+            entries.Clear())
+
 /// A single deadline covers all redirects and the response body.
 type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
     let timeout = defaultArg timeout (TimeSpan.FromSeconds(10.))
@@ -433,8 +534,9 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
     // Additional origins never inherit the server handler's credentials or certificate exceptions.
     let additionalClient = makeClient (new HttpClientHandler())
     let maxCachedLists = 8
-    let producers = Dictionary<string * TrustedCertificate option, XRoadMemberClass list>()
-    let centralServices = Dictionary<string * TrustedCertificate option, string list>()
+    let producers = BoundedCache<_, XRoadMemberClass list>(maxCachedLists)
+    let centralServices = BoundedCache<_, string list>(maxCachedLists)
+    let methods = BoundedCache<_, XRoadServiceIdentifier list>(maxCachedLists)
 
     let uncached _ load = load ()
 
@@ -483,26 +585,13 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 invalidOp $"{operation} at {origin uri}: the security server returned a SOAP fault."
         parse doc
 
-    let getList (cache: Dictionary<_, 'a>) operation (server: SecurityServer) (instance: string) refresh parse =
+    let getList (cache: BoundedCache<_, 'a>) operation (server: SecurityServer) (instance: string) refresh parse =
         let policy = serverOnly server
         let address = Uri(server.Uri, $"{operation}?xRoadInstance={Uri.EscapeDataString(instance)}")
         let key = address.AbsoluteUri, server.Certificate
-        match lock cache (fun () -> cache.TryGetValue(key)) with
-        | true, result when not refresh -> result
-        | _ ->
-            let result = discover policy operation address Get parse
-            lock cache (fun () ->
-                // A refresh may have completed while this request was in flight.
-                match cache.TryGetValue(key) with
-                | true, current when not refresh -> current
-                | _ when lifetime.IsCancellationRequested -> result
-                | _ ->
-                    if cache.Count >= maxCachedLists && not (cache.ContainsKey(key)) then
-                        cache.Remove(Seq.head cache.Keys) |> ignore
-                    cache[key] <- result
-                    result)
+        cache.GetOrLoad key refresh (fun () -> discover policy operation address Get parse)
 
-    let loadDocument getOrLoad policy name (uri: Uri) =
+    let loadDocument getOrLoad policy (localInputs: LocalInputs option) name (uri: Uri) =
         if uri.IsFile then
             let path = uri.LocalPath
             if uri.IsUnc || uri.Host <> "" || path.StartsWith("//", StringComparison.Ordinal) || path.StartsWith(@"\\", StringComparison.Ordinal) then
@@ -513,7 +602,9 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
             getOrLoad file (fun () ->
                 try
                     use stream = File.OpenRead(path)
-                    uri, loadXml stream
+                    match localInputs with
+                    | Some inputs -> uri, inputs.Read(path, stream)
+                    | None -> uri, loadXml stream
                 with
                 | :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException ->
                     invalidOp $"{name}: cannot read local file `{diagnosticFileName uri}`. Check its path and permissions."
@@ -527,34 +618,40 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
     member _.ListCentralServices server instance refresh =
         getList centralServices "listCentralServices" server instance refresh parseCentralServices
 
-    member _.ListMethods server clientId producerId =
-        let service = XRoadServiceIdentifier(producerId, "listMethods")
-        discover (serverOnly server) service.ServiceCode server.Uri (ListMethods(buildListMethodsRequest clientId service)) parseMethods
+    member _.ListMethods server clientId producerId refresh =
+        let policy = serverOnly server
+        let memberKey (id: XRoadMemberIdentifier) =
+            id.XRoadInstance, id.MemberClass, id.MemberCode, id.SubsystemCode
+        let key = server.Uri.OriginalString, server.Certificate, memberKey clientId, memberKey producerId
+        methods.GetOrLoad key refresh (fun () ->
+            let service = XRoadServiceIdentifier(producerId, "listMethods")
+            discover policy service.ServiceCode server.Uri (ListMethods(buildListMethodsRequest clientId service)) parseMethods)
 
     member _.GetWsdl (server: SecurityServer) clientId serviceId =
         download "getWsdl" server.Uri (GetWsdl(clientId, serviceId)) uncached (serverOnly server) |> snd
 
-    member _.LoadDocument name uri = loadDocument uncached (serverOnly (SecurityServer uri)) name uri
+    member _.LoadDocument name uri = loadDocument uncached (serverOnly (SecurityServer uri)) None name uri
 
     /// Share a document under every redirect URI for the duration of one generation.
-    member _.CreateDocumentLoader(?source: Uri, ?allowedSchemaOrigins: Set<Origin>, ?certificate: TrustedCertificate) =
+    member _.CreateDocumentLoader(?source: Uri, ?allowedSchemaOrigins: Set<Origin>, ?certificate: TrustedCertificate, ?localInputs: LocalInputs) =
         // Only the original WSDL or security server contributes an implicit origin.
         let policy =
             { Server = source |> Option.filter (fun uri -> not uri.IsFile) |> Option.map originKey
               Additional = defaultArg allowedSchemaOrigins Set.empty
               Certificate = certificate }
-        let documents = Dictionary<Uri, Uri * XDocument>()
-        let getOrLoad uri load =
-            match documents.TryGetValue(uri) with
+        let documents = Dictionary<_, Uri * XDocument>()
+        let getOrLoad (uri: Uri) load =
+            let key = if uri.IsFile then Choice1Of2 uri else Choice2Of2 (requestKey uri)
+            match documents.TryGetValue(key) with
             | true, result -> result
             | _ ->
                 let result = load ()
-                documents[uri] <- result
+                documents[key] <- result
                 result
         fun name uri ->
             // A local intermediate schema cannot relax the original HTTPS requirement.
             source |> Option.iter (fun initial -> checkDowngrade name initial uri)
-            loadDocument getOrLoad policy name uri
+            loadDocument getOrLoad policy localInputs name uri
 
     interface IDisposable with
         member _.Dispose() =
@@ -563,8 +660,9 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 client.Dispose()
                 additionalClient.Dispose()
                 lifetime.Dispose()
-                lock producers producers.Clear
-                lock centralServices centralServices.Clear
+                producers.Close()
+                centralServices.Close()
+                methods.Close()
 
 /// A malformed URL can contain credentials. Never turn it into a file name.
 let tryAbsoluteUri context (location: string) =
