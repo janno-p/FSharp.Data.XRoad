@@ -74,19 +74,42 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual({"findings": [expected], "references": [ref]}, json.loads(standards.read_text()))
         self.assertEqual({"findings": [expected], "references": [ref, other]}, json.loads(spec.read_text()))
 
-        fixed = dict(expected, decision="fixed", evidence="test passed")
+        fixed = dict(expected, decision="fixed", resolution="The client now rejects this input.",
+                     evidence="example input\nThe regression test passed.")
         standards.write_text(json.dumps({"findings": [fixed], "references": [ref]}))
         self.prepare("--import-reports")
         self.assertEqual([fixed], json.loads(standards.read_text())["findings"])
         second = self.prepare()
-        self.assertIn("test passed", (second / "standards.md").read_text())
-        self.assertNotIn("test passed", (second / "spec.md").read_text())
-        self.assertNotIn("test passed", (first / "standards.md").read_text())
+        brief = (second / "standards.md").read_text()
+        for value in ("defect", "fixed", finding["finding"], fixed["resolution"]):
+            self.assertIn(value, brief)
+        self.assertNotIn(finding["evidence"], brief)
+        self.assertNotIn("The regression test passed.", brief)
+        self.assertNotIn(fixed["resolution"], (second / "spec.md").read_text())
+        self.assertNotIn(fixed["resolution"], (first / "standards.md").read_text())
+        history = second / "standards-history.json"
+        self.assertIn(str(history), brief)
+        self.assertEqual({"findings": [fixed], "references": [ref]}, json.loads(history.read_text()))
         self.report(second, "standards", references=[ref, dict(ref, revision="a" * 40)])
         self.report(second, "spec")
         self.prepare("--import-reports")
         self.assertEqual([ref, dict(ref, revision="a" * 40)], json.loads(standards.read_text())["references"])
+        self.assertEqual([ref], json.loads(history.read_text())["references"])
         self.assertEqual([expected], json.loads(spec.read_text())["findings"])
+
+    def test_prior_references_remain_available_without_findings(self):
+        first = self.prepare("staged", "--no-spec")
+        ref = {"source": "repos/test/repo/contents/client.py", "revision": self.base}
+        self.report(first, "standards", references=[ref])
+        self.prepare("--import-reports")
+        second = self.prepare()
+        brief = (second / "standards.md").read_text()
+        history = second / "standards-history.json"
+        self.assertIn(str(history), brief)
+        self.assertNotIn(ref["source"], brief)
+        self.assertEqual({"findings": [], "references": [ref]}, json.loads(history.read_text()))
+        self.assertFalse((first / history.name).exists())
+        self.assertFalse((second / "spec-history.json").exists())
 
     def test_import_requires_valid_reports_for_the_entire_round(self):
         folder = self.prepare("staged", "--spec", "AGENTS.md")
@@ -154,8 +177,13 @@ class PrepareTests(unittest.TestCase):
         self.assertIn("smells.md", standards)
         self.assertNotIn("Spec evidence", standards)
         self.assertNotIn("protocol.md", standards)
-        self.assertIn("Spec evidence", spec)
-        self.assertIn("protocol.md?ref=" + self.base, spec)
+        self.assertIn("example", spec)
+        self.assertNotIn("Spec evidence", spec)
+        self.assertNotIn("protocol.md", spec)
+        snapshot = second / "spec-history.json"
+        self.assertIn(str(snapshot), spec)
+        self.assertNotIn(str(snapshot), standards)
+        self.assertEqual(ledger, json.loads(snapshot.read_text()))
         self.assertNotIn("Spec evidence", (first / "spec.md").read_text())
         self.assertIn("literal", spec)
         self.assertEqual("literal [a] file", self.git("diff", "--cached", "--name-only"))
@@ -220,7 +248,7 @@ class PrepareTests(unittest.TestCase):
                    "category": "defect", "decision": "open"}
         record = {"findings": [finding], "references": []}
         for field, invalid in [("target", "HEAD"), ("category", "preference"),
-                               ("decision", "ignored"), ("evidence", " ")]:
+                                ("decision", "ignored"), ("evidence", " "), ("resolution", [])]:
             with self.subTest(field=field):
                 good = dict(finding, target=self.git("write-tree"))
                 record["findings"] = [{**good, field: invalid}]

@@ -18,6 +18,8 @@ For changes to parsing, normalization or authorization, trace each changed rule 
 
 When replacing a transport, parser, cache or other component, or moving behavior between components, list the guarantees the old path enforced. Include any that now depend on a library default.
 
+When changing caching or resource ownership, trace every owner that can retain a result, including delayed computations and framework caches. Identify what must survive refresh, eviction, failure and disposal. Test overlapping operations in both completion orders. Verify that discarded results can be released while live consumers remain usable.
+
 For each rule or guarantee, map the applicable input categories to public callers in the test fixtures or working notes.
 
 - Pair each rejection with a nearby valid input. Exercise equivalent representations, including missing, empty and duplicate values where they have distinct meanings.

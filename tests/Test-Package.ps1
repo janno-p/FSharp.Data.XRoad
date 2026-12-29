@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 # Run from the repository root after dotnet build -c Release.
-# On Linux, pass -IsolateNetwork to disconnect each build after restore.
+# On Linux, pass -IsolateNetwork to disconnect builds and F# Interactive after restore.
 param([switch]$IsolateNetwork)
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +16,20 @@ function Assert-OnlyReference([string]$project, [string]$kind, [string]$include)
     }
 }
 
+function Invoke-Consumer {
+    if ($IsolateNetwork -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        # Hosted Ubuntu can restrict user namespaces. Drop privileges before running dotnet.
+        $uid = id -u
+        $gid = id -g
+        sudo -n /usr/bin/unshare --net --setgid $gid --setuid $uid -- `
+            /usr/bin/env "HOME=$HOME" "PATH=$env:PATH" dotnet @args
+    } elseif ($IsolateNetwork) {
+        unshare --user --map-current-user --net dotnet @args
+    } else {
+        dotnet @args
+    }
+}
+
 $fixture = "$PSScriptRoot/Package"
 Assert-OnlyReference "$fixture/Contracts/Contracts.fsproj" PackageReference 'FSharp.Data.XRoad'
 Assert-OnlyReference "$fixture/App/App.csproj" ProjectReference '../Contracts/Contracts.fsproj'
@@ -25,7 +39,7 @@ $work = [IO.Directory]::CreateTempSubdirectory('xroad-').FullName
 try {
     dotnet paket pack "$work/feed" --version $version
 
-    Copy-Item "$fixture/Package.slnx", "$fixture/NuGet.Config" $work
+    Copy-Item "$fixture/Package.slnx", "$fixture/NuGet.Config", "$fixture/Interactive.fsx" $work
     foreach ($project in 'Contracts', 'App') {
         $destination = New-Item -ItemType Directory -Path "$work/$project"
         Copy-Item "$fixture/$project/*" $destination -Recurse -Exclude bin,obj
@@ -41,18 +55,7 @@ try {
         Push-Location -LiteralPath $directory
         try {
             Write-Host "Building from $directory"
-            if ($IsolateNetwork -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
-                # Hosted Ubuntu can restrict user namespaces. Create only the network
-                # namespace as root, then drop privileges before running the build.
-                $uid = id -u
-                $gid = id -g
-                sudo -n /usr/bin/unshare --net --setgid $gid --setuid $uid -- `
-                    /usr/bin/env "HOME=$HOME" "PATH=$env:PATH" dotnet @build
-            } elseif ($IsolateNetwork) {
-                unshare --user --map-current-user --net dotnet @build
-            } else {
-                dotnet @build
-            }
+            Invoke-Consumer @build
         }
         finally {
             Pop-Location
@@ -62,6 +65,21 @@ try {
     $package = "$work/packages/fsharp.data.xroad/$version"
     if (Get-ChildItem "$package/typeproviders" -Recurse -Filter FSharp.Core.dll) {
         throw 'The provider must use the FSharp.Core assembly supplied by the compiler.'
+    }
+
+    # FSI loads the generated assembly into its own process. Exercise both compilation modes.
+    $provider = "$package/typeproviders/fsharp41/netstandard2.1"
+    $references = @("--reference:$provider/NodaTime.dll", "--reference:$provider/Optional.dll",
+                    "--reference:$package/lib/netstandard2.1/FSharp.Data.XRoad.dll")
+    Push-Location -LiteralPath $work
+    try {
+        Write-Host 'Testing the package with F# Interactive'
+        Invoke-Consumer fsi @references --exec Interactive.fsx
+        Write-Host 'Testing the package with F# Interactive --multiemit-'
+        Invoke-Consumer fsi --multiemit- @references --exec Interactive.fsx
+    }
+    finally {
+        Pop-Location
     }
 
     $assets = Get-Content "$work/Contracts/obj/project.assets.json" -Raw | ConvertFrom-Json -AsHashtable

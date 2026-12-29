@@ -5,6 +5,8 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
+& "$PSScriptRoot/Update-ProviderSdkPatch.ps1" -Check
+
 $root = Split-Path -Parent $PSScriptRoot
 $provider = 'src/FSharp.Data.XRoad.DesignTime'
 $tests = 'tests/FSharp.Data.XRoad.DesignTime.Tests'

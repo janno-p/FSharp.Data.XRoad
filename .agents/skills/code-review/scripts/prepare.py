@@ -115,6 +115,7 @@ def validate_record(record):
                            for key in ("target", "finding", "evidence"))
                 or item.get("category") not in ("defect", "violation", "suggestion")
                 or item.get("decision") not in ("open", "fixed", "accepted", "deferred")
+                or ("resolution" in item and not isinstance(item["resolution"], str))
                 or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", item["target"])):
             raise ValueError(f"Invalid finding: {item}")
     for ref in record["references"]:
@@ -138,17 +139,17 @@ def validate_record(record):
     return record
 
 
-def history(record):
-    lines = ["Prior findings and decisions for this axis:"]
+def history(stage, folder, axis, record):
+    if not record["findings"] and not record["references"]:
+        return ""
+    # Pin this axis's evidence before the coordinator updates the session again.
+    name = f"{axis}-history.json"
+    save(stage / name, record)
+    lines = ["Prior findings and decisions for this axis:",
+             f"For reproduction steps, earlier targets and source revisions, read `{folder / name}`."]
     for item in record["findings"]:
-        lines.append("- " + json.dumps(item, ensure_ascii=False))
-    for ref in record["references"]:
-        source, rev = ref["source"], ref["revision"]
-        if source.startswith("repos/"):
-            lines.append(shlex.join(["gh", "api", "--cache", "1h", "-H",
-                                     "Accept: application/vnd.github.raw+json", f"{source}?ref={rev}"]))
-        else:
-            lines.append(f"- {source} ({rev})")
+        summary = {k: item[k] for k in ("category", "decision", "finding", "resolution") if k in item}
+        lines.append("- " + json.dumps(summary, ensure_ascii=False))
     return "\n".join(lines)
 
 
@@ -223,7 +224,6 @@ def main(argv):
     previous = directory / state["last"] if "last" in state else None
     records = {axis: validate_record(load(directory / f"{axis}.json")) if previous else {"findings": [], "references": []}
                for axis in axes}
-    histories = {axis: history(records[axis]) for axis in axes}
     issues = [snapshot(issue, previous / f"issue-{i}.json" if previous else None)
               for i, issue in enumerate(state["issue"], 1)]
     defaults = run("git", "ls-tree", "--name-only", target, "--", *DEFAULTS).splitlines()
@@ -247,10 +247,11 @@ def main(argv):
             sources.extend(documents(stage, folder, axis, target, files))
             inputs = "\n".join("- " + line for line in sources)
             template = {"axis": axis, "target": target, "findings": [], "references": []}
+            prior = history(stage, folder, axis, records[axis])
             brief = (f"# {axis.title()}\n\n{common}\n{roles[axis]}\n{context}"
                      f"Report path: {reports / (axis + '.json')}\n"
                      f"Report template: `{json.dumps(template)}`\n\n{extra}\n"
-                     f"Read these sources:\n{inputs}\n\n{histories[axis]}\n")
+                     f"Read these sources:\n{inputs}\n\n{prior}\n")
             (stage / f"{axis}.md").write_text(brief, encoding="utf-8")
         reports.mkdir(parents=True)
         stage.rename(folder)

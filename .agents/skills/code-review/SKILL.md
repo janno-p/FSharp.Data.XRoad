@@ -56,7 +56,9 @@ python3 "$prepare" "$session" --import-reports
 
 The helper validates every report against its axis and pinned target before updating `standards.json` and `spec.json` at the session root. It deduplicates references by source and revision within each axis. If import fails, have the affected reviewer correct its report and retry the same command.
 
-Read the imported findings. New findings start `open`. The coordinator records each resolution (`fixed`, `accepted` or `deferred`) and its evidence in the session-root file. Keep the original reports and pinned briefs unchanged. Reimporting preserves decisions for the same target, category and finding.
+Read the imported findings. New findings start `open`. In the session-root file, set each `decision` to `fixed`, `accepted` or `deferred`. Summarize the change or trade-off in one sentence in `resolution`. Append test results and other supporting details to `evidence`. Keep the original reports and pinned briefs unchanged. Reimporting preserves decisions for the same target, category and finding.
+
+On repeat reviews, each brief lists that axis's findings, decisions and resolutions. It links to a snapshot of the full evidence and source revisions for that round.
 
 Present the reports under `## Standards` and `## Spec`. Keep each axis's findings and ordering separate. End with totals by category and the worst open issue within each axis. A suggestion can close with a recorded decision and no code change.
 
