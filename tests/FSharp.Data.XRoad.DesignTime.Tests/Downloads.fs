@@ -71,25 +71,11 @@ let private xml stream (body: string) =
 let private redirect stream location =
     write stream $"HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
-let private clients = """<x:clientList xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
-    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode></x:id><x:name>Agency</x:name></x:member>
-    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>registry</i:subsystemCode></x:id></x:member>
-    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>other</i:subsystemCode></x:id></x:member>
-    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>789</i:memberCode></x:id><x:name>Office</x:name></x:member>
-</x:clientList>"""
-
 let private central = """<x:centralServiceList xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
     <x:centralService><i:serviceCode>lookupPerson</i:serviceCode></x:centralService>
 </x:centralServiceList>"""
 
-let private methods = """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
-        xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
-    <s:Body><x:listMethodsResponse><x:service>
-        <i:xRoadInstance>EE</i:xRoadInstance><i:memberClass>GOV</i:memberClass>
-        <i:memberCode>456</i:memberCode><i:subsystemCode>registry</i:subsystemCode>
-        <i:serviceCode>lookup</i:serviceCode><i:serviceVersion>v1</i:serviceVersion>
-    </x:service></x:listMethodsResponse></s:Body>
-</s:Envelope>"""
+let private methods = listMethodsResponse "registry" "v1"
 
 let private checkGetWsdlAsync (provider: XRoadInstanceProvider) (service: Type) =
     let calls =

@@ -4,7 +4,10 @@ open FSharp.Data.XRoad
 open FsUnit.Xunit
 open FsUnitTyped
 open System
+open System.Diagnostics
+open System.IO
 open System.Net.Http
+open System.Reflection
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
@@ -103,6 +106,73 @@ let private soap = XNamespace.Get("http://schemas.xmlsoap.org/soap/envelope/")
 let private xroad = XNamespace.Get("http://x-road.eu/xsd/xroad.xsd")
 let private identifiers = XNamespace.Get("http://x-road.eu/xsd/identifiers")
 
+#if !NETFRAMEWORK
+// FSI needs the runtime at its original build location to find the adjacent typeproviders directory.
+let private runDiscoveryScript (discovery: Uri) (runtime: Uri) =
+    let configuration = typeof<XRoadServiceIdentifier>.Assembly.GetCustomAttribute<AssemblyConfigurationAttribute>().Configuration
+    let library = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/FSharp.Data.XRoad/bin",
+                                               configuration, "netstandard2.1", "FSharp.Data.XRoad.dll"))
+    let folder = Directory.CreateTempSubdirectory("xroad-discovery-")
+    try
+        let source = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "DiscoveredServices.fsx"))
+        let script = Path.Combine(folder.FullName, "DiscoveredServices.fsx")
+        File.WriteAllText(script, source.Replace("urn:discovery", discovery.AbsoluteUri))
+        let start = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardError = true)
+        start.ArgumentList.Add("fsi")
+        for assembly in [ Path.Combine(AppContext.BaseDirectory, "NodaTime.dll")
+                          Path.Combine(AppContext.BaseDirectory, "Optional.dll")
+                          library ] do
+            start.ArgumentList.Add("--reference:" + assembly)
+        for arg in [ "--exec"; script; runtime.AbsoluteUri ] do start.ArgumentList.Add(arg)
+        use fsi = Process.Start(start)
+        let errors = fsi.StandardError.ReadToEndAsync()
+        if not (fsi.WaitForExit(60000)) then
+            fsi.Kill(entireProcessTree = true)
+            fsi.WaitForExit()
+            failwith "F# Interactive timed out during service discovery."
+        Assert.True(fsi.ExitCode = 0, errors.GetAwaiter().GetResult())
+    finally
+        folder.Delete(true)
+
+[<Fact>]
+let ``Compiled discovered services send getWsdl only to the caller's runtime destinations`` () =
+    use discovery = new SoapServer.Server(fun request stream ->
+        let response =
+            match request.Method, request.Path with
+            | "GET", "/listClients?xRoadInstance=EE" -> SoapServer.clients
+            | "POST", "/xroad" ->
+                let xml = XElement.Parse(Text.Encoding.UTF8.GetString(request.Body))
+                let producer = xml.Element(soap + "Header").Element(xroad + "service")
+                Assert.Equal("listMethods", producer.Element(identifiers + "serviceCode").Value)
+                match producer.Element(identifiers + "subsystemCode") with
+                | null -> SoapServer.listMethodsResponse "" ""
+                | subsystem -> SoapServer.listMethodsResponse subsystem.Value "v1"
+            | _ -> failwith $"Unexpected {request.Method} {request.Path}"
+        SoapServer.respond stream "text/xml" (Text.Encoding.UTF8.GetBytes(response)))
+    let contentType, body = SoapServer.wsdlResponse "<definitions name='Tõnu'/>"
+    use runtime = new SoapServer.Server(fun _ stream -> SoapServer.respond stream contentType body)
+    runDiscoveryScript discovery.Uri runtime.Uri
+    Assert.Equal(3, discovery.Requests.Length)
+    let expected = [|
+        "/xroad", "", ""
+        "/xroad", "registry", "v1"
+        "/other/xroad?tenant=test", "registry", "v1"
+        "/other/xroad?tenant=test", "", ""
+    |]
+    Assert.Equal(expected.Length, runtime.Requests.Length)
+    for (path, subsystem, version), request in Array.zip expected runtime.Requests do
+        Assert.Equal("POST", request.Method)
+        Assert.Equal(path, request.Path)
+        Assert.Contains("X-Test-Client: runtime", request.Headers, StringComparer.OrdinalIgnoreCase)
+        let xml = XElement.Parse(Text.Encoding.UTF8.GetString(request.Body))
+        let header = xml.Element(soap + "Header")
+        let client = header.Element(xroad + "client")
+        Assert.Equal("123", client.Element(identifiers + "memberCode").Value)
+        Assert.Equal("client", client.Element(identifiers + "subsystemCode").Value)
+        Assert.Equal("456", header.Element(xroad + "service").Element(identifiers + "memberCode").Value)
+        SoapServer.checkWsdlTarget subsystem "lookup" version xml
+#endif
+
 let private fields (element: XElement) =
     element.Elements() |> Seq.map (fun e -> e.Name, e.Value) |> Seq.toList
 
@@ -131,6 +201,20 @@ let private checkBody version (envelope: XElement) =
         | Some v -> xroad + "serviceVersion", v
         | None -> ()
     ]
+
+[<Fact>]
+let ``Service identifiers preserve the producer, service code and version when round-tripped`` () =
+    let optionalField = function null -> "" | value -> value
+    for subsystem in [ null; ""; "registry"; "v1" ] do
+        let producer = XRoadMemberIdentifier("EE", "GOV", "456", subsystem)
+        for code in [ "Tõnu"; "v2"; "v000"; "V12"; "v1.1" ] do
+            for version in [ null; ""; "v1"; "v123"; "alpha"; "v1.1" ] do
+                let target = XRoadServiceIdentifier(producer, code, version)
+                let parsed = XRoadServiceIdentifier.Parse(target.ToString())
+                let expected = optionalField subsystem, code, optionalField version
+                let actual = parsed.Owner.SubsystemCode, parsed.ServiceCode, parsed.ServiceVersion
+                Assert.Equal(producer.ToString(), parsed.Owner.ToString())
+                Assert.Equal(expected, actual)
 
 let serviceIdentifiers = SoapServer.serviceIdentifiers
 
@@ -257,6 +341,94 @@ let ``Cancellation stops an in-flight GetWsdlAsync without retrying or serializi
     let! next = service.GetWsdlAsync(http, clientId, CancellationToken.None)
     Assert.Equal(wsdl, next)
     Assert.Equal(2, handler.Requests.Count)
+}
+
+[<Fact>]
+let ``Cancelling GetWsdlAsync during a partial multipart response releases the connection`` () = task {
+    use received = new ManualResetEventSlim()
+    use disconnected = new ManualResetEventSlim()
+    use server = new SoapServer.Server(fun _ stream ->
+        SoapServer.write stream ("HTTP/1.1 200 OK\r\nContent-Type: multipart/related; boundary=parts\r\n" +
+                                 "Content-Length: 1024\r\n\r\n--parts\r\nContent-Type: text/xml\r\n\r\n<")
+        SoapServer.waitForDisconnect stream
+        disconnected.Set())
+    // Wait until the client has received the response headers before cancelling the buffered read.
+    let handler =
+        { new HttpClientHandler() with
+            override _.SendAsync(request, token) =
+                let sending = base.SendAsync(request, token)
+                task {
+                    let! response = sending
+                    received.Set()
+                    return response
+                } }
+    use http = new HttpClient(handler, BaseAddress = Uri(server.Uri, "/gateway/xroad?tenant=test"))
+    use cancellation = new CancellationTokenSource()
+    let pending = service.GetWsdlAsync(http, clientId, cancellation.Token)
+    Assert.True(received.Wait(5000))
+    Assert.False(pending.IsCompleted)
+    cancellation.Cancel()
+    let! completed = Task.WhenAny(pending, Task.Delay(4000))
+    Assert.Same(pending, completed)
+    let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> pending)
+    Assert.True(pending.IsCanceled)
+    Assert.True(disconnected.Wait(4000))
+    let request = Assert.Single(server.Requests)
+    Assert.Equal("POST", request.Method)
+    Assert.Equal("/gateway/xroad?tenant=test", request.Path)
+    SoapServer.checkWsdlTarget "registry" "lookup" "v1" (XElement.Parse(Text.Encoding.UTF8.GetString(request.Body)))
+}
+
+[<Fact>]
+let ``Concurrent GetWsdlAsync calls keep message IDs, destinations, attachments and cancellation independent`` () = task {
+    let count = 64
+    let address = Uri("https://server.example/default/xroad?tenant=test")
+    let destination = Uri("https://other.example/override/xroad?tenant=test")
+    let requests = Collections.Concurrent.ConcurrentQueue<string * string * Uri>()
+    use started = new CountdownEvent(count)
+    let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let description memberCode = $"<definitions name='{memberCode}'/>"
+    let handler =
+        { new HttpMessageHandler() with
+            override _.SendAsync(request, token) = task {
+                let! xml = request.Content.ReadAsStringAsync()
+                let header = XElement.Parse(xml).Element(soap + "Header")
+                let memberCode = header.Element(xroad + "client").Element(identifiers + "memberCode").Value
+                requests.Enqueue(header.Element(xroad + "id").Value, memberCode, request.RequestUri)
+                if not started.IsSet then started.Signal() |> ignore
+                do! release.Task
+                token.ThrowIfCancellationRequested()
+                return SoapServer.wsdlHttpResponse (description memberCode)
+            } }
+    use http = new HttpClient(handler, BaseAddress = address)
+    use cancellation = new CancellationTokenSource()
+    let invoke i =
+        let client = XRoadMemberIdentifier("EE", "GOV", string i)
+        let token = if i = 3 then cancellation.Token else CancellationToken.None
+        if i % 2 = 0 then service.GetWsdlAsync(http, client, token)
+        else service.GetWsdlAsync(http, client, destination, token)
+    let calls = Array.init count invoke
+    try
+        Assert.True(started.Wait(5000))
+        for call in calls do Assert.False(call.IsCompleted)
+        cancellation.Cancel()
+    finally
+        release.SetResult(())
+    for i, call in Array.indexed calls do
+        if i = 3 then
+            let! _ = Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> call)
+            Assert.True(call.IsCanceled)
+        else
+            let! actual = call
+            Assert.Equal(description (string i), actual)
+    let! next = invoke count
+    Assert.Equal(description (string count), next)
+    Assert.Equal(count + 1, requests.Count)
+    Assert.Distinct(requests |> Seq.map (fun (id, _, _) -> id))
+    for i, (id, memberCode, uri) in requests |> Seq.sortBy (fun (_, code, _) -> int code) |> Seq.indexed do
+        Assert.False(String.IsNullOrWhiteSpace(id))
+        Assert.Equal(string i, memberCode)
+        Assert.Equal((if i % 2 = 0 then address else destination), uri)
 }
 
 [<Fact>]

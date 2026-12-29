@@ -112,6 +112,24 @@ let reply contentType body (call: Uri -> 'T) =
     let result = call server.Uri
     result, (Array.exactlyOne server.Requests).Body
 
+let clients = """<x:clientList xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
+    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode></x:id><x:name>Agency</x:name></x:member>
+    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>registry</i:subsystemCode></x:id></x:member>
+    <x:member><x:id i:objectType="SUBSYSTEM"><i:memberClass>GOV</i:memberClass><i:memberCode>456</i:memberCode><i:subsystemCode>other</i:subsystemCode></x:id></x:member>
+    <x:member><x:id i:objectType="MEMBER"><i:memberClass>GOV</i:memberClass><i:memberCode>789</i:memberCode></x:id><x:name>Office</x:name></x:member>
+</x:clientList>"""
+
+let listMethodsResponse subsystem version =
+    let field name value = if value = "" then "" else $"<i:{name}>{value}</i:{name}>"
+    $"""<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+        xmlns:x="http://x-road.eu/xsd/xroad.xsd" xmlns:i="http://x-road.eu/xsd/identifiers">
+    <s:Body><x:listMethodsResponse><x:service>
+        <i:xRoadInstance>EE</i:xRoadInstance><i:memberClass>GOV</i:memberClass>
+        <i:memberCode>456</i:memberCode>{field "subsystemCode" subsystem}
+        <i:serviceCode>lookup</i:serviceCode>{field "serviceVersion" version}
+    </x:service></x:listMethodsResponse></s:Body>
+</s:Envelope>"""
+
 let multipartBody parts =
     [ for part in parts do
           yield "--parts"
