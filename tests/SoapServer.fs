@@ -57,7 +57,7 @@ let waitForDisconnect (stream: Stream) =
         | _ -> reraise()
 
 // Serve loopback requests on an ephemeral port, without an HTTP.sys reservation.
-type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2) =
+type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2, ?nextCertificate: X509Certificate2) =
     let listener = new TcpListener(IPAddress.Loopback, 0)
     // Concurrent fixtures can collide between binding an ephemeral port and listening.
     let rec start retries =
@@ -86,6 +86,8 @@ type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2) =
                 match certificate with
                 | None -> serve stream
                 | Some cert ->
+                    // Closing a connection lets a later download see a replacement certificate.
+                    let cert = if requests.IsEmpty then cert else defaultArg nextCertificate cert
                     use tls = new SslStream(stream)
                     // A client rejecting the certificate can disconnect before sending HTTP.
                     try

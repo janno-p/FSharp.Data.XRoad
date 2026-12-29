@@ -25,6 +25,7 @@ type internal IMetaServices =
 [<AutoOpen>]
 module Runtime =
     open System
+    open System.Threading
 
     // The provider, HttpClient and legacy download paths share the SOAP contract.
     let internal prepareWsdlCall (clientId: XRoadMemberIdentifier) (serviceId: XRoadServiceIdentifier) =
@@ -45,6 +46,19 @@ module Runtime =
         | part :: _ -> part
         | [] -> invalidOp "Missing getWsdl attachment."
 
+    // The compiler must redact SOAP faults and deserializer errors before displaying them.
+    let internal getWsdlAsync httpClient destination clientId serviceId (cancellationToken: CancellationToken) readSoap = task {
+        cancellationToken.ThrowIfCancellationRequested()
+        let message, readParts = prepareWsdlCall clientId serviceId
+        let! contentType, body = (HttpClientTransport.send httpClient destination message cancellationToken).ConfigureAwait(false)
+        cancellationToken.ThrowIfCancellationRequested()
+        let attachment = readSoap (fun () -> readParts contentType body) |> wsdlAttachment
+        cancellationToken.ThrowIfCancellationRequested()
+        let description = MimeXml.readText attachment
+        cancellationToken.ThrowIfCancellationRequested()
+        return description
+    }
+
     let downloadWsdl uri (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
         let message, readParts = prepareWsdlCall client service
         let endpoint = { new AbstractEndpointDeclaration(Uri(uri)) }
@@ -58,24 +72,14 @@ open System.Net.Http
 open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Threading
-open FSharp.Data.XRoad.Protocol
 
 [<Extension>]
 type XRoadServiceIdentifierExtensions =
     /// Retrieve the service description from the specified security server using the caller's HTTP client.
     [<Extension>]
     static member GetWsdlAsync(serviceId: XRoadServiceIdentifier, httpClient: HttpClient, clientId: XRoadMemberIdentifier,
-                               destination: Uri, [<Optional>] cancellationToken: CancellationToken) = task {
-        cancellationToken.ThrowIfCancellationRequested()
-        let message, readParts = MetaServices.Runtime.prepareWsdlCall clientId serviceId
-        let! contentType, body = (HttpClientTransport.send httpClient destination message cancellationToken).ConfigureAwait(false)
-        cancellationToken.ThrowIfCancellationRequested()
-        let attachment = readParts contentType body |> MetaServices.Runtime.wsdlAttachment
-        cancellationToken.ThrowIfCancellationRequested()
-        let description = MimeXml.readText attachment
-        cancellationToken.ThrowIfCancellationRequested()
-        return description
-    }
+                               destination: Uri, [<Optional>] cancellationToken: CancellationToken) =
+        MetaServices.Runtime.getWsdlAsync httpClient destination clientId serviceId cancellationToken (fun read -> read ())
 
     /// Retrieve the service description from the security server at HttpClient.BaseAddress.
     [<Extension>]

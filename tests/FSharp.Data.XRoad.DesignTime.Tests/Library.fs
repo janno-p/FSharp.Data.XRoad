@@ -47,7 +47,7 @@ let ``Service discovery reads the SOAP part identified by the multipart start pa
     use http = new Http.Client()
     let methods, _ =
         SoapServer.reply $"""multipart/related; start="{start}"; boundary=parts""" body (fun uri ->
-            http.ListMethods uri client registry)
+            http.ListMethods (Http.SecurityServer uri) client registry)
     Assert.Equal("SERVICE:EE/GOV/456/registry/lookup/v1", (List.exactlyOne methods).ToString())
 
 [<Fact>]
@@ -80,8 +80,8 @@ let private generateTypesFiltered filter serviceId =
     let clientId = "SUBSYSTEM:ee-dev/GOV/70000310/kir-arendus" |> XRoadMemberIdentifier.Parse
     use http = new Http.Client()
     let server = Uri(Common.host)
-    let document = http.GetWsdl server clientId serviceId
-    let options = { LanguageCode = "en"; OperationFilter = filter; AllowedSchemaOrigins = Set.empty }
+    let document = http.GetWsdl (Http.SecurityServer server) clientId serviceId
+    let options = { LanguageCode = "en"; OperationFilter = filter; AllowedSchemaOrigins = Set.empty; TrustedCertificate = None }
     let schema = ProducerDescription.Load(http, document, options, securityServerUri = server)
     let asm = ProvidedAssembly()
     let serviceTy = ProvidedTypeDefinition(asm, "FSharp.Data.XRoad", "GenerateTypesUsingMetaService", Some typeof<obj>, isErased=false)

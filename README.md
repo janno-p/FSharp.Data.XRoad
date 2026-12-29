@@ -17,6 +17,26 @@ Service discovery, `getWsdl`, and downloads of WSDL and XML schemas have these l
 `LoadXRoadInstance` keeps up to eight member lists and eight central service lists in memory per provider instance.
 Set `ForceRefresh` to `true` to request fresh lists when the provider runs.
 
+### Trust a self-signed HTTPS certificate
+
+Get the SHA-256 fingerprint of the complete server certificate from the server administrator through a trusted channel.
+Use 64 hexadecimal digits in either case. You can separate the byte pairs with colons.
+Replace the example fingerprint and address with your own values.
+
+```fsharp
+type Registry = GenerateTypesUsingServiceDescription<
+    "https://server.example.org:8443/registry.wsdl",
+    TrustedServerCertificateSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef">
+```
+
+`LoadXRoadInstance` and `GenerateTypesUsingMetaService` accept the same parameter.
+The exception covers only the original HTTPS host and port, including XML schemas from that address.
+The certificate must match the host and the current date. The provider rejects any other certificate error.
+If the platform trusts a replacement certificate, the provider accepts it even if the fingerprint changes.
+An empty or omitted fingerprint uses platform trust alone.
+Runtime `GetWsdlAsync` uses the certificate policy of the application's `HttpClient`.
+Generated service calls also keep their own certificate policy. They never inherit the design-time exception.
+
 ## Schema origins
 
 An origin consists of the scheme, host and effective port.

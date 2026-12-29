@@ -5,7 +5,6 @@ open System.Diagnostics
 open System.IO
 open System.Net
 open System.Net.Http
-open System.Net.Security
 open System.Reflection
 open System.Security.Cryptography
 open System.Security.Cryptography.X509Certificates
@@ -25,7 +24,8 @@ let private producer = XRoadMemberIdentifier("EE", "GOV", "456")
 let private options origins : Schema.GenerationOptions =
     { LanguageCode = "en"
       OperationFilter = []
-      AllowedSchemaOrigins = Http.parseSchemaOrigins origins }
+      AllowedSchemaOrigins = Http.parseSchemaOrigins origins
+      TrustedCertificate = None }
 
 let private config () =
     let references =
@@ -38,18 +38,24 @@ let private apply (provider: ITypeProvider) name arguments =
     let ns = provider.GetNamespaces() |> Array.exactlyOne
     provider.ApplyStaticArguments(ns.ResolveTypeName(name), [| "Fixture" |], arguments)
 
-let private instance provider (uri: Uri) =
-    apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false |]
+let private instanceWithCertificate provider (fingerprint: string) (uri: Uri) =
+    apply provider "LoadXRoadInstance" [| uri.AbsoluteUri; "SUBSYSTEM:EE/GOV/123/client"; false; fingerprint |]
 
-let private generateForService provider (service: string) (origins: string) (schemaBaseUri: string) (uri: Uri) =
+let private instance provider = instanceWithCertificate provider ""
+
+let private generateForServiceWithCertificate provider (fingerprint: string) (service: string) (origins: string) (schemaBaseUri: string) (uri: Uri) =
     apply provider "GenerateTypesUsingMetaService"
-        [| uri.AbsoluteUri; client.ToString(); service; "en"; ""; schemaBaseUri; origins |]
+        [| uri.AbsoluteUri; client.ToString(); service; "en"; ""; schemaBaseUri; origins; fingerprint |]
 
-let private generateUsingMetaServiceWithOrigins provider = generateForService provider "SERVICE:EE/GOV/456/registry/lookup/v1"
+let private lookup = "SERVICE:EE/GOV/456/registry/lookup/v1"
+let private generateForService provider = generateForServiceWithCertificate provider ""
+let private generateUsingMetaServiceWithOrigins provider = generateForService provider lookup
 let private generateUsingMetaService provider = generateUsingMetaServiceWithOrigins provider ""
 
-let private generateFromLocationWithOrigins provider (origins: string) (source: string) =
-    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; ""; origins |]
+let private generateFromLocationWithCertificate provider (fingerprint: string) (origins: string) (source: string) =
+    apply provider "GenerateTypesUsingServiceDescription" [| source; "en"; ""; origins; fingerprint |]
+
+let private generateFromLocationWithOrigins provider = generateFromLocationWithCertificate provider ""
 
 let private generateFromLocation provider = generateFromLocationWithOrigins provider ""
 
@@ -137,7 +143,7 @@ let ``Discovery queries only the selected producer when its services are explore
 let ``Discovery reuses the member list until refresh or provider disposal`` () =
     use server = new Server(fun _ stream -> xml stream clients)
     let explore provider refresh =
-        apply provider "LoadXRoadInstance" [| server.Uri.AbsoluteUri; "MEMBER:EE/GOV/123"; refresh |]
+        apply provider "LoadXRoadInstance" [| server.Uri.AbsoluteUri; "MEMBER:EE/GOV/123"; refresh; "" |]
         |> nested "Producers" |> nested "GOV" |> ignore
     do
         use provider = new XRoadInstanceProvider(config())
@@ -164,7 +170,7 @@ let ``A slower discovery request cannot replace a refreshed central service list
                     started.Set()
                     original.Task }
     use http = new Http.Client(handler = handler)
-    let getList = http.ListCentralServices (Uri("https://server.test/")) "EE"
+    let getList = http.ListCentralServices (Http.SecurityServer(Uri("https://server.test/"))) "EE"
     let pending = Task.Run(fun () -> getList false)
     try
         Assert.True(started.Wait(5000))
@@ -421,10 +427,11 @@ let ``Original WSDL and security server addresses validate the host before sendi
         let check call = checkHost accepted "Invalid HTTP host" call
         let address path = Uri(origin + path)
         check (fun () -> Schema.ProducerDescription.Load(http, address "/service.wsdl", options "") |> ignore)
-        check (fun () -> http.ListClients (address "/xroad") "EE" false |> ignore)
-        check (fun () -> http.ListCentralServices (address "/xroad") "EE" false |> ignore)
-        check (fun () -> http.ListMethods (address "/listMethods") client producer |> ignore)
-        check (fun () -> http.GetWsdl (address "/getWsdl") client (XRoadServiceIdentifier(producer, "lookup")) |> ignore))
+        let server = Http.SecurityServer(address "/xroad")
+        check (fun () -> http.ListClients server "EE" false |> ignore)
+        check (fun () -> http.ListCentralServices server "EE" false |> ignore)
+        check (fun () -> http.ListMethods (Http.SecurityServer(address "/listMethods")) client producer |> ignore)
+        check (fun () -> http.GetWsdl (Http.SecurityServer(address "/getWsdl")) client (XRoadServiceIdentifier(producer, "lookup")) |> ignore))
 
 [<Theory>]
 [<MemberData(nameof resolvedHostOrigins)>]
@@ -450,7 +457,7 @@ let ``Discovery validates the original host before resolving list addresses`` ()
     use forbidden = new Server(fun _ stream -> xml stream clients)
     let alias = $"http://loopback:{forbidden.Uri.Port}/xroad"
     use provider = new XRoadInstanceProvider(config())
-    let root = apply provider "LoadXRoadInstance" [| alias; "MEMBER:EE/GOV/123"; false |]
+    let root = apply provider "LoadXRoadInstance" [| alias; "MEMBER:EE/GOV/123"; false; "" |]
     for group in ["Producers"; "CentralServices"] do
         let error = root |> nested group |> literal "<Note>"
         Assert.Contains("host", error)
@@ -756,7 +763,7 @@ let ``A second redirect cannot send a meta service POST to a different port`` (o
             generateUsingMetaServiceWithOrigins provider origins "" server.Uri |> ignore
         | "listMethods" ->
             use http = new Http.Client()
-            http.ListMethods server.Uri client producer |> ignore
+            http.ListMethods (Http.SecurityServer server.Uri) client producer |> ignore
         | _ -> failwith $"Unexpected operation {operation}")
     Assert.Empty(forbidden.Requests)
     Assert.Equal(2, server.Requests.Length)
@@ -766,22 +773,268 @@ let ``A second redirect cannot send a meta service POST to a different port`` (o
     Assert.Contains("redirect", error.Message)
     Assert.DoesNotContain("private-token", error.ToString())
 
-let private certificate () =
-    use key = RSA.Create()
-    key.KeySize <- 2048
-    let request = CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-    let names = SubjectAlternativeNameBuilder()
-    names.AddIpAddress(IPAddress.Loopback)
-    request.CertificateExtensions.Add(names.Build())
-    let now = DateTimeOffset.UtcNow
+let private withServerKey (cert: X509Certificate2) =
     // Windows TLS needs a private key that Schannel can reopen.
-    use cert = request.CreateSelfSigned(now.AddDays(-1.), now.AddDays(1.))
     let pfx = cert.Export(X509ContentType.Pfx)
 #if NETFRAMEWORK
     new X509Certificate2(pfx)
 #else
     X509CertificateLoader.LoadPkcs12(pfx, null)
 #endif
+
+let private issueCertificate issue =
+    use key = RSA.Create()
+    key.KeySize <- 2048
+    let request = CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+    use cert = issue request key DateTimeOffset.UtcNow
+    withServerKey cert
+
+let private addNames (request: CertificateRequest) =
+    let names = SubjectAlternativeNameBuilder()
+    names.AddIpAddress(IPAddress.Loopback)
+    names.AddDnsName("localhost")
+    request.CertificateExtensions.Add(names.Build())
+
+let private certificate () =
+    issueCertificate (fun request _ now ->
+        addNames request
+        request.CreateSelfSigned(now.AddDays(-1.), now.AddDays(1.)))
+
+let private fingerprint (cert: X509Certificate2) =
+    use hash = SHA256.Create()
+    hash.ComputeHash(cert.Export(X509ContentType.Cert)) |> Array.map (sprintf "%02X") |> String.concat ""
+
+let private withColons digest = digest |> Seq.chunkBySize 2 |> Seq.map String |> String.concat ":"
+
+let private checkDiscoveryRejection provider value address =
+    let root = instanceWithCertificate provider value address
+    for group, operation in ["Producers", "listClients"; "CentralServices", "listCentralServices"] do
+        root |> nested group |> literal "<Note>" |> checkDiagnostic operation "TLS certificate"
+
+let private rejectConfiguration (address: Uri) value reason =
+    use discovery = new XRoadInstanceProvider(config())
+    use services = new XRoadServiceProvider(config())
+    let reject action =
+        let error = Assert.Throws<InvalidOperationException>(Action action)
+        checkDiagnostic "TrustedServerCertificateSha256" reason (error.ToString())
+    reject (fun () -> instanceWithCertificate discovery value address |> ignore)
+    reject (fun () -> generateFromLocationWithCertificate services value "" address.AbsoluteUri |> ignore)
+    reject (fun () -> generateForServiceWithCertificate services value lookup "" "" address |> ignore)
+
+[<Fact>]
+let ``A malformed fingerprint stops every provider before it sends a request`` () =
+    use cert = certificate ()
+    use server = new Server((fun _ stream -> xml stream clients), cert)
+    let digest = fingerprint cert
+    let pairs = withColons digest
+    for value in [ " "; "private-token"; digest.Substring(1); digest + "0"; " " + digest
+                   digest + "\n"; digest + "," + digest; "g" + digest.Substring(1); "０" + digest.Substring(1)
+                   pairs + ":"; ":" + pairs; pairs.Remove(2, 1); pairs.Replace(":", "::"); digest.Insert(1, ":") ] do
+        rejectConfiguration server.Uri value "64 hexadecimal digits"
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``A certificate exception requires an HTTPS source even with an authorized schema origin`` () =
+    use server = new Server(fun _ stream -> xml stream clients)
+    let value = String.replicate 64 "a"
+    rejectConfiguration server.Uri value "HTTPS"
+    withLocalFiles ["service.wsdl", description] (fun provider ->
+        let error = Assert.Throws<InvalidOperationException>(fun () ->
+            generateFromLocationWithCertificate provider value "https://schemas.example.org" "service.wsdl" |> ignore)
+        checkDiagnostic "TrustedServerCertificateSha256" "HTTPS" (error.ToString()))
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``Discovery isolates both cached lists and delayed meta service calls by certificate`` () =
+    use cert = certificate ()
+    use server = new Server((fun request stream ->
+        match request.Path with
+        | "/listClients?xRoadInstance=EE" -> xml stream clients
+        | "/listCentralServices?xRoadInstance=EE" -> xml stream central
+        | "/xroad" -> xml stream methods
+        | _ -> failwith $"Unexpected {request.Path}"), cert)
+    use provider = new XRoadInstanceProvider(config())
+    let digest = fingerprint cert
+    let explore value =
+        let root = instanceWithCertificate provider value server.Uri
+        root |> nested "CentralServices" |> nested "lookupPerson" |> ignore
+        root |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+             |> nested "Subsystems" |> nested "registry" |> nested "Services"
+    let services = explore digest
+    for value in [""; String.replicate 64 "0"] do
+        checkDiscoveryRejection provider value server.Uri
+    explore (withColons (digest.ToLowerInvariant())) |> ignore
+    services |> nested "lookup/v1" |> ignore
+    Assert.Equal<string>([ "GET"; "GET"; "POST" ], server.Requests |> Array.map _.Method)
+
+[<Fact>]
+let ``A known self-signed certificate permits the WSDL and its schemas only for that trust policy`` () =
+    use cert = certificate ()
+    use server = new Server((fun request stream ->
+        match request.Path with
+        | "/xroad" -> xml stream description
+        | "/types.xsd" -> xml stream (schemaIncluding "person.xsd")
+        | "/person.xsd" -> xml stream personSchema
+        | _ -> failwith $"Unexpected {request.Path}"), cert)
+    use provider = new XRoadServiceProvider(config())
+    let generate value = generateFromLocationWithCertificate provider value "" server.Uri.AbsoluteUri |> assertPerson
+    let digest = fingerprint cert
+    generate (digest.ToLowerInvariant())
+    generate (withColons digest)
+    for value in [""; String.replicate 64 "0"] do
+        let error = Assert.Throws<HttpRequestException>(fun () -> generate value)
+        checkDiagnostic "WSDL" "TLS certificate" (error.ToString())
+    Assert.Equal<string>([ "/xroad"; "/types.xsd"; "/person.xsd" ], server.Requests |> Array.map _.Path)
+
+#if !NETFRAMEWORK
+[<Fact>]
+let ``A platform-trusted replacement certificate works with the original fingerprint`` () =
+    Assert.SkipUnless(OperatingSystem.IsLinux(), "This test uses OpenSSL's process-local SSL_CERT_FILE on Linux.")
+    use original = certificate ()
+    use replacement = certificate ()
+    use server = new Server((fun _ stream -> xml stream (wsdlWithSchema personSchema)), replacement)
+    let digest = fingerprint original
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<HttpRequestException>(fun () ->
+        generateFromLocationWithCertificate provider digest "" server.Uri.AbsoluteUri |> ignore)
+    checkDiagnostic "WSDL" "TLS certificate" (error.ToString())
+    Assert.Empty(server.Requests)
+    // Give only the child compiler platform trust for the replacement certificate.
+    let folder = Directory.CreateTempSubdirectory("xroad-trust-")
+    try
+        let pem = Path.Combine(folder.FullName, "replacement.pem")
+        let script = Path.Combine(folder.FullName, "consumer.fsx")
+        File.WriteAllText(pem, replacement.ExportCertificatePem())
+        File.WriteAllLines(script, [|
+            "open FSharp.Data.XRoad"
+            $"""type Registry = GenerateTypesUsingServiceDescription<"{server.Uri}", TrustedServerCertificateSha256 = "{digest}">"""
+            "let person = Registry.DefinedTypes.EuXRoadTypes.Person()"
+        |])
+        let start = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardError = true)
+        start.Environment["SSL_CERT_FILE"] <- pem
+        start.Environment["TMPDIR"] <- folder.FullName
+        start.ArgumentList.Add("fsi")
+        for reference in [typeof<Optional.Option<int>>; typeof<NodaTime.Instant>; typeof<XRoadServiceProvider>] do
+            start.ArgumentList.Add("--reference:" + reference.Assembly.Location)
+        start.ArgumentList.Add("--exec")
+        start.ArgumentList.Add(script)
+        use compiler = Process.Start(start)
+        let errors = compiler.StandardError.ReadToEndAsync()
+        if not (compiler.WaitForExit(30000)) then
+            compiler.Kill(true)
+            failwith "Timed out waiting for F# Interactive."
+        Assert.True(compiler.ExitCode = 0, errors.GetAwaiter().GetResult())
+        Assert.Single(server.Requests) |> ignore
+    finally
+        folder.Delete(true)
+#endif
+
+[<Fact>]
+let ``A trusted security server supplies a getWsdl attachment and schema without changing runtime trust`` () =
+    use cert = certificate ()
+    use server = new Server((fun request stream ->
+        match request.Method, request.Path with
+        | "POST", "/xroad" -> redirect stream "/getWsdl"
+        | "POST", "/getWsdl" ->
+            let contentType, body = wsdlResponse description
+            respond stream contentType body
+        | "GET", "/types.xsd" -> xml stream personSchema
+        | _ -> failwith $"Unexpected {request.Method} {request.Path}"), cert)
+    use provider = new XRoadServiceProvider(config())
+    let generate value =
+        generateForServiceWithCertificate provider value lookup "" server.Uri.AbsoluteUri server.Uri |> assertPerson
+    generate (fingerprint cert)
+    generate (fingerprint cert |> withColons)
+    for value in [""; String.replicate 64 "0"] do
+        let error = Assert.Throws<HttpRequestException>(fun () -> generate value)
+        checkDiagnostic "getWsdl" "TLS certificate" (error.ToString())
+    use runtime = new HttpClient(BaseAddress = server.Uri)
+    let service = XRoadServiceIdentifier.Parse(lookup)
+    Assert.Throws<HttpRequestException>(fun () -> service.GetWsdlAsync(runtime, client).GetAwaiter().GetResult() |> ignore) |> ignore
+    Assert.Equal<string>([ "/xroad"; "/getWsdl"; "/types.xsd" ], server.Requests |> Array.map _.Path)
+    Assert.Equal<byte>(server.Requests[0].Body, server.Requests[1].Body)
+    checkWsdlTarget "registry" "lookup" "v1" (XElement.Parse(Encoding.UTF8.GetString(server.Requests[0].Body)))
+
+let private rejectCertificate (cert: X509Certificate2) =
+    use server = new Server((fun _ stream -> xml stream (wsdlWithSchema personSchema)), cert)
+    use discovery = new XRoadInstanceProvider(config())
+    checkDiscoveryRejection discovery (fingerprint cert) server.Uri
+    use provider = new XRoadServiceProvider(config())
+    let error = Assert.Throws<HttpRequestException>(fun () ->
+        generateFromLocationWithCertificate provider (fingerprint cert) "" server.Uri.AbsoluteUri |> ignore)
+    checkDiagnostic "WSDL" "TLS certificate" (error.ToString())
+    let metaError = Assert.Throws<HttpRequestException>(fun () ->
+        generateForServiceWithCertificate provider (fingerprint cert) lookup "" "" server.Uri |> ignore)
+    checkDiagnostic "getWsdl" "TLS certificate" (metaError.ToString())
+    Assert.Empty(server.Requests)
+
+[<Fact>]
+let ``A reissued certificate with the same key cannot use the exception for subsequent downloads`` () =
+    use key = RSA.Create()
+    key.KeySize <- 2048
+    let request = CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+    addNames request
+    let now = DateTimeOffset.UtcNow
+    let issue days =
+        use cert = request.CreateSelfSigned(now.AddDays(-1.), now.AddDays(days))
+        withServerKey cert
+    use trusted = issue 1.
+    use cert = issue 2.
+    let digest = fingerprint trusted
+    use provider = new XRoadServiceProvider(config())
+    use discovery = new XRoadInstanceProvider(config())
+    let rejectSchema fromAttachment =
+        use source = new Server((fun request stream ->
+            if request.Method = "POST" then
+                let contentType, body = wsdlResponse description
+                respond stream contentType body
+            else xml stream description), trusted, cert)
+        let error = Assert.Throws<HttpRequestException>(fun () ->
+            if fromAttachment then
+                generateForServiceWithCertificate provider digest lookup "" source.Uri.AbsoluteUri source.Uri |> ignore
+            else generateFromLocationWithCertificate provider digest "" source.Uri.AbsoluteUri |> ignore)
+        checkDiagnostic "XML schema" "TLS certificate" (error.ToString())
+        Assert.Single(source.Requests) |> ignore
+    rejectSchema true
+    rejectSchema false
+    use list = new Server((fun _ stream -> xml stream clients), trusted, cert)
+    instanceWithCertificate discovery digest list.Uri |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+    |> nested "Services" |> literal "<Note>" |> checkDiagnostic "listMethods" "TLS certificate"
+    Assert.Single(list.Requests) |> ignore
+
+[<Theory>]
+[<InlineData("CN=other")>]
+[<InlineData("CN=localhost")>]
+let ``A matching fingerprint cannot trust another issuer even when its name matches the subject`` (issuer: string) =
+    use cert = issueCertificate (fun request key now ->
+        addNames request
+        use authority = RSA.Create()
+        authority.KeySize <- 2048
+        let signer = X509SignatureGenerator.CreateForRSA(authority, RSASignaturePadding.Pkcs1)
+        use leaf = request.Create(X500DistinguishedName(issuer), signer, now.AddDays(-1.), now.AddDays(1.), [| 1uy |])
+        leaf.CopyWithPrivateKey(key))
+    rejectCertificate cert
+
+[<Theory>]
+[<InlineData("expired")>]
+[<InlineData("future")>]
+[<InlineData("wrong host")>]
+[<InlineData("client authentication only")>]
+let ``A matching fingerprint cannot excuse other certificate errors`` (problem: string) =
+    use cert = issueCertificate (fun request _ now ->
+        if problem = "wrong host" then
+            let names = SubjectAlternativeNameBuilder()
+            names.AddDnsName("other.example")
+            request.CertificateExtensions.Add(names.Build())
+        else addNames request
+        if problem = "client authentication only" then
+            let usage = OidCollection()
+            usage.Add(Oid("1.3.6.1.5.5.7.3.2")) |> ignore
+            request.CertificateExtensions.Add(X509EnhancedKeyUsageExtension(usage, true))
+        let start = if problem = "future" then 1. else -2.
+        let finish = if problem = "expired" then -1. else 2.
+        request.CreateSelfSigned(now.AddDays(start), now.AddDays(finish)))
+    rejectCertificate cert
 
 [<Fact>]
 let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`` () =
@@ -792,9 +1045,10 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
         let error = Assert.Throws<HttpRequestException>(Action call)
         Assert.Contains(operation, error.Message)
         Assert.Contains("TLS certificate", error.Message)
-    rejected "listClients" (fun () -> http.ListClients server.Uri "EE" false |> ignore)
-    rejected "listCentralServices" (fun () -> http.ListCentralServices server.Uri "EE" false |> ignore)
-    rejected "listMethods" (fun () -> http.ListMethods server.Uri client producer |> ignore)
+    let securityServer = Http.SecurityServer server.Uri
+    rejected "listClients" (fun () -> http.ListClients securityServer "EE" false |> ignore)
+    rejected "listCentralServices" (fun () -> http.ListCentralServices securityServer "EE" false |> ignore)
+    rejected "listMethods" (fun () -> http.ListMethods securityServer client producer |> ignore)
     rejected "WSDL" (fun () -> Schema.ProducerDescription.Load(http, server.Uri, options "") |> ignore)
     use provider = new XRoadServiceProvider(config())
     use wsdl = new Server(wsdlWithSchemaRedirect server.Uri)
@@ -803,30 +1057,44 @@ let ``Discovery, WSDL, XML schemas and getWsdl reject an untrusted HTTPS server`
     rejected "getWsdl" (fun () -> generateUsingMetaService provider "" server.Uri |> ignore)
     Assert.Empty(server.Requests)
 
-let private trusting (cert: X509Certificate2) =
-    // Trust just the fixture certificate on this test client. Leave platform trust unchanged.
-    let handler = new HttpClientHandler()
-    handler.ServerCertificateCustomValidationCallback <- fun _ actual _ errors ->
-        errors = SslPolicyErrors.RemoteCertificateChainErrors && cert.Equals(actual)
-    new Http.Client(handler = handler)
-
 [<Theory>]
-[<InlineData(false)>]
-[<InlineData(true)>]
-let ``An authorized schema origin cannot inherit a certificate exception from the WSDL port`` (viaRedirect: bool) =
+[<InlineData(false, false)>]
+[<InlineData(false, true)>]
+[<InlineData(true, false)>]
+[<InlineData(true, true)>]
+let ``An authorized schema origin cannot inherit the certificate exception of a WSDL or getWsdl attachment`` (viaRedirect: bool, differentHost: bool) =
     use cert = certificate ()
-    use other = new Server((fun _ stream -> xml stream personSchema), cert)
-    let serve =
-        if viaRedirect then wsdlWithSchemaRedirect other.Uri
-        else fun _ stream -> xml stream (description.Replace("types.xsd", other.Uri.AbsoluteUri))
+    use other = new Server((fun request stream ->
+        if request.Path = "/control" then xml stream (wsdlWithSchema personSchema)
+        else xml stream personSchema), cert)
+    // Both names match the certificate. Change only the host or only the port.
+    let destination (uri: Uri) =
+        if differentHost then Uri($"https://localhost:{uri.Port}/forbidden") else other.Uri
+    let serve (request: Request) stream =
+        let authority = request.Headers |> List.find (fun h -> h.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
+        let target = destination (Uri("https://" + authority.Substring(5).Trim()))
+        let wsdl = if viaRedirect then description else description.Replace("types.xsd", target.AbsoluteUri)
+        match request.Method, request.Path with
+        | "POST", "/xroad" ->
+            let contentType, body = wsdlResponse wsdl
+            respond stream contentType body
+        | "GET", "/xroad" -> xml stream wsdl
+        | "GET", "/types.xsd" -> redirect stream target.AbsoluteUri
+        | "GET", "/control" -> xml stream (wsdlWithSchema personSchema)
+        | _ -> xml stream personSchema
     use server = new Server(serve, cert)
-    use http = trusting cert
-    let origins = other.Uri.GetLeftPart(UriPartial.Authority)
-    let error = Assert.Throws<HttpRequestException>(fun () ->
-        Schema.ProducerDescription.Load(http, server.Uri, options origins) |> ignore)
-    Assert.Contains("TLS certificate", error.Message)
-    Assert.Equal((if viaRedirect then 2 else 1), server.Requests.Length)
+    use provider = new XRoadServiceProvider(config())
+    let origins = (destination server.Uri).GetLeftPart(UriPartial.Authority)
+    let digest = fingerprint cert
+    let reject call =
+        let error = Assert.Throws<HttpRequestException>(Action call)
+        checkDiagnostic "XML schema" "TLS certificate" (error.ToString())
+        Assert.Contains(origins, error.Message)
+    reject (fun () -> generateFromLocationWithCertificate provider digest origins server.Uri.AbsoluteUri |> ignore)
+    reject (fun () -> generateForServiceWithCertificate provider digest lookup origins server.Uri.AbsoluteUri server.Uri |> ignore)
+    Assert.Equal((if viaRedirect then 4 else 2), server.Requests.Length)
     Assert.Empty(other.Requests)
+    generateFromLocationWithCertificate provider digest "" (origins + "/control") |> assertPerson
 
 [<Fact>]
 let ``An HTTPS download refuses a downgrade before contacting the HTTP server`` () =
@@ -838,15 +1106,15 @@ let ``An HTTPS download refuses a downgrade before contacting the HTTP server`` 
         | "/service.wsdl" -> xml stream (description.Replace("types.xsd", forbidden.Uri.AbsoluteUri))
         | "/redirect.wsdl" -> xml stream description
         | _ -> redirect stream forbidden.Uri.AbsoluteUri), cert)
-    use http = trusting cert
-    let _, doc = http.LoadDocument "XML" server.Uri
-    Assert.Equal("clientList", doc.Root.Name.LocalName)
-    let error = Assert.Throws<InvalidOperationException>(fun () -> http.ListClients server.Uri "EE" false |> ignore)
-    Assert.Contains("downgrade", error.Message)
+    use provider = new XRoadServiceProvider(config())
+    use discovery = new XRoadInstanceProvider(config())
+    let digest = fingerprint cert
+    instanceWithCertificate discovery digest server.Uri |> nested "Producers" |> literal "<Note>"
+    |> checkDiagnostic "listClients" "downgrade"
     let origins = forbidden.Uri.GetLeftPart(UriPartial.Authority)
     for path in ["service.wsdl"; "redirect.wsdl"] do
         let schemaError = Assert.Throws<InvalidOperationException>(fun () ->
-            Schema.ProducerDescription.Load(http, Uri(server.Uri, path), options origins) |> ignore)
+            generateFromLocationWithCertificate provider digest origins (Uri(server.Uri, path).AbsoluteUri) |> ignore)
         Assert.Contains("downgrade", schemaError.Message)
     Assert.Empty(forbidden.Requests)
 
@@ -1041,6 +1309,22 @@ let ``The download timeout covers a stalled response body and releases the conne
     Assert.True(closed.Wait(3500))
 
 [<Fact>]
+let ``The provider deadline covers a stalled getWsdl attachment after a redirect`` () =
+    use closed = new ManualResetEventSlim()
+    use server = new Server(fun request stream ->
+        if request.Path = "/xroad" then redirect stream "/getWsdl"
+        else
+            write stream "HTTP/1.1 200 OK\r\nContent-Type: multipart/related; boundary=parts\r\nContent-Length: 500\r\n\r\n--parts\r\n"
+            waitForDisconnect stream
+            closed.Set())
+    use http = new Http.Client(timeout = TimeSpan.FromMilliseconds(750.))
+    let error = Assert.Throws<TimeoutException>(fun () ->
+        http.GetWsdl (Http.SecurityServer server.Uri) client (XRoadServiceIdentifier.Parse lookup) |> ignore)
+    checkDiagnostic "getWsdl" "timed out" (error.ToString())
+    Assert.True(closed.Wait(3500))
+    Assert.Equal(2, server.Requests.Length)
+
+[<Fact>]
 let ``Disposing the discovery provider cancels an outstanding request`` () =
     use received = new ManualResetEventSlim()
     use server = new Server(fun _ stream ->
@@ -1140,7 +1424,7 @@ let private checkDownloadFailure operation (reason: string) reply =
     let discover select (address: Uri) =
         use provider = new XRoadInstanceProvider(config())
         // Discovery GETs replace the original query with the X-Road instance.
-        apply provider "LoadXRoadInstance" [| address.AbsoluteUri; "SUBSYSTEM:private-token/GOV/123/client"; false |]
+        apply provider "LoadXRoadInstance" [| address.AbsoluteUri; "SUBSYSTEM:private-token/GOV/123/client"; false; "" |]
         |> select |> literal "<Note>"
     let direct _ = reply
     let withDocument (matches: Request -> bool) document request stream =
@@ -1267,6 +1551,43 @@ let ``Malformed getWsdl responses stop generation without disclosing the respons
 [<MemberData(nameof providerDownloads)>]
 let ``An oversized XML response fails before the editor buffers its contents`` operation =
     checkMalformedResponse (fun () -> checkDownloadFailure operation "size limit" oversizedXml)
+
+let private chunked contentType (chunks: byte[] seq) stream =
+    write stream $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    for chunk in chunks do
+        write stream $"{chunk.Length:X}\r\n"
+        stream.Write(chunk, 0, chunk.Length)
+        write stream "\r\n"
+    write stream "0\r\n\r\n"
+
+[<Theory>]
+[<MemberData(nameof providerDownloads)>]
+let ``An oversized chunked response reports the XML size limit`` (operation: string) =
+    let chunks = Seq.replicate 512 (Array.zeroCreate<byte> 65536)
+    for header in ["text/xml"; "text/xml\r\nContent-Length: 1"] do
+        checkDownloadFailure operation "size limit" (chunked header (Seq.append chunks [[| 1uy |]]))
+
+[<Fact>]
+let ``Chunked meta service responses preserve the SOAP envelope and WSDL attachment`` () =
+    let contentType, body = wsdlResponse (wsdlWithSchema personSchema)
+    use server = new Server(fun request stream ->
+        match request.Method, request.Path with
+        | "GET", "/listClients?xRoadInstance=EE" -> chunked "text/xml" [Encoding.UTF8.GetBytes(clients)] stream
+        | "GET", "/listCentralServices?xRoadInstance=EE" -> chunked "text/xml" [Encoding.UTF8.GetBytes(central)] stream
+        | "GET", "/xroad" -> chunked "text/xml" [Encoding.UTF8.GetBytes(description)] stream
+        | "GET", "/types.xsd" -> chunked "text/xml" [Encoding.UTF8.GetBytes(personSchema)] stream
+        | "POST", "/xroad" -> chunked "text/xml" [Encoding.UTF8.GetBytes(methods)] stream
+        | "POST", "/getWsdl" -> chunked contentType [body] stream
+        | _ -> failwith $"Unexpected {request.Method} {request.Path}")
+    use discovery = new XRoadInstanceProvider(config())
+    let root = instance discovery server.Uri
+    root |> nested "CentralServices" |> nested "lookupPerson" |> ignore
+    root |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+    |> nested "Services" |> nested "lookup/v1" |> ignore
+    use provider = new XRoadServiceProvider(config())
+    generatePerson provider server.Uri.AbsoluteUri
+    generateUsingMetaService provider "" (Uri(server.Uri, "/getWsdl")) |> assertPerson
+    checkDownloadFailure "getWsdl" "Missing getWsdl attachment" (chunked "text/xml" [Encoding.UTF8.GetBytes(List.last wsdlRoot)])
 
 [<Theory>]
 [<MemberData(nameof providerDownloads)>]

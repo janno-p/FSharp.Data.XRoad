@@ -1042,7 +1042,8 @@ module Parser =
 type internal GenerationOptions =
     { LanguageCode: string
       OperationFilter: string list
-      AllowedSchemaOrigins: Set<Http.Origin> }
+      AllowedSchemaOrigins: Set<Http.Origin>
+      TrustedCertificate: Http.TrustedCertificate option }
 
 /// Combines operations and types documented in producer definitions.
 type internal ProducerDescription =
@@ -1059,7 +1060,7 @@ type internal ProducerDescription =
               TypeSchemas = definitions |> Parser.parseSchema loadDocument location }
 
     static member Load(http: Http.Client, uri: Uri, options: GenerationOptions) =
-        let loadDocument = http.CreateDocumentLoader(source = uri, allowedSchemaOrigins = options.AllowedSchemaOrigins)
+        let loadDocument = http.CreateDocumentLoader(source = uri, allowedSchemaOrigins = options.AllowedSchemaOrigins, ?certificate = options.TrustedCertificate)
         let effectiveUri, document = loadDocument "WSDL" uri
         let location = Parser.DocumentLocation.FromUri(effectiveUri)
         ProducerDescription.Parse(loadDocument, document, location, options)
@@ -1071,5 +1072,5 @@ type internal ProducerDescription =
 
     static member Load(http: Http.Client, document: XDocument, options: GenerationOptions, securityServerUri: Uri, ?schemaBaseUri: Uri) =
         let location = Parser.DocumentLocation.Attachment(securityServerUri, schemaBaseUri)
-        let loadDocument = http.CreateDocumentLoader(source = securityServerUri, allowedSchemaOrigins = options.AllowedSchemaOrigins)
+        let loadDocument = http.CreateDocumentLoader(source = securityServerUri, allowedSchemaOrigins = options.AllowedSchemaOrigins, ?certificate = options.TrustedCertificate)
         ProducerDescription.Parse(loadDocument, document, location, options)

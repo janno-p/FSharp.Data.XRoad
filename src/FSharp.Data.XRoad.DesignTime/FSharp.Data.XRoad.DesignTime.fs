@@ -16,33 +16,40 @@ open ProviderImplementation.ProvidedTypes
 
 [<AutoOpen>]
 module internal Helpers =
-    let (|ArrayOf3|) (args: obj array) =
+    let (|DiscoveryArguments|) (args: obj array) =
         match args with
-        | [| arg1; arg2; arg3 |] -> (unbox<'a> arg1, unbox<'b> arg2, unbox<'c> arg3)
+        | [| server; client; refresh; fingerprint |] ->
+            unbox<string> server, unbox<string> client, unbox<bool> refresh, unbox<string> fingerprint
         | _ -> failwith "never"
 
     let parseOperationFilters : string -> string list = function
         | null -> []
         | value -> value.Split([| ',' |], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun x -> x.Trim()) |> Array.toList
 
-    let private options languageCode filter origins =
+    let options languageCode filter origins certificate =
         { LanguageCode = languageCode
           OperationFilter = parseOperationFilters filter
-          AllowedSchemaOrigins = Http.parseSchemaOrigins origins }
+          AllowedSchemaOrigins = Http.parseSchemaOrigins origins
+          TrustedCertificate = certificate }
 
     let (|WsdlArguments|) args =
         match Array.map unbox<string> args with
-        | [| input; language; filter; origins |] -> input, options language filter origins
+        | [| input; language; filter; origins |] -> input, options language filter origins None
         | _ -> failwith "never"
 
     let (|MetaServiceArguments|) args =
         match Array.map unbox<string> args with
-        | [| server; client; service; language; filter; baseUri; origins |] ->
-            server, client, service, baseUri, options language filter origins
+        | [| address; client; service; language; filter; baseUri; origins; fingerprint |] ->
+            let server = Http.SecurityServer(Uri(address), fingerprint)
+            server, client, service, baseUri, options language filter origins server.Certificate
         | _ -> failwith "never"
 
     let toStaticParams def =
         def |> List.map (fun (parameter: ProvidedStaticParameter, doc) -> parameter.AddXmlDoc(doc); parameter)
+
+    let trustedCertificateParameter () =
+        ProvidedStaticParameter("TrustedServerCertificateSha256", typeof<string>, ""),
+        "SHA-256 fingerprint of the complete self-signed certificate for this HTTPS host and port. Use 64 hexadecimal digits, optionally in pairs separated by colons."
 
     let createHttpClient (provider: TypeProviderForNamespaces) =
         let http = new Http.Client()
@@ -106,15 +113,15 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         ])
         serviceTy
 
-    let createServicesType securityServerUri clientId (ownerId: XRoadMemberIdentifier) =
+    let createServicesType server clientId (ownerId: XRoadMemberIdentifier) =
         let servicesTy = ProvidedTypeDefinition("Services", Some typeof<obj>, hideObjectMethods=true)
         servicesTy.AddXmlDoc($"Services defined for {ownerId}.")
         addDiscovery servicesTy (fun () ->
-            http.ListMethods (Uri(securityServerUri)) clientId ownerId
+            http.ListMethods server clientId ownerId
             |> List.map (fun serviceId -> createServiceTy clientId serviceId :> MemberInfo))
         servicesTy
 
-    let createXRoadSubsystemType securityServerUri clientId (subsystemId: XRoadMemberIdentifier) =
+    let createXRoadSubsystemType server clientId (subsystemId: XRoadMemberIdentifier) =
         let xRoadInstance, memberClass, memberCode, subsystemCode = (subsystemId.XRoadInstance, subsystemId.MemberClass, subsystemId.MemberCode, subsystemId.SubsystemCode)
         let subsystemTy = ProvidedTypeDefinition(subsystemCode, Some typeof<obj>, hideObjectMethods=true)
         subsystemTy.AddXmlDoc (sprintf "Subsystem %s." subsystemCode)
@@ -123,11 +130,11 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, memberClass, memberCode, subsystemCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, subsystemId.ToString()) :> MemberInfo
 
-            yield createServicesType securityServerUri clientId subsystemId :> MemberInfo
+            yield createServicesType server clientId subsystemId :> MemberInfo
         ])
         subsystemTy
 
-    let createXRoadMemberType securityServerUri clientId xRoadInstance xRoadMemberClassName (xRoadMember: Http.XRoadMember) =
+    let createXRoadMemberType server clientId xRoadInstance xRoadMemberClassName (xRoadMember: Http.XRoadMember) =
         let xRoadMemberCode = xRoadMember.Code
         let xRoadMemberId = XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMember.Code)
         let xRoadMemberTy = ProvidedTypeDefinition(sprintf "%s (%s)" xRoadMember.Name xRoadMember.Code, Some typeof<obj>, hideObjectMethods=true)
@@ -138,7 +145,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             yield ProvidedProperty("Identifier", typeof<XRoadMemberIdentifier>, isStatic=true, getterCode=(fun _ -> <@@ XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode) @@>)) :> MemberInfo
             yield ProvidedField.Literal("IdentifierString", typeof<string>, XRoadMemberIdentifier(xRoadInstance, xRoadMemberClassName, xRoadMemberCode).ToString()) :> MemberInfo
 
-            yield createServicesType securityServerUri clientId xRoadMemberId :> MemberInfo
+            yield createServicesType server clientId xRoadMemberId :> MemberInfo
 
             match xRoadMember.Subsystems with
             | [] -> ()
@@ -149,35 +156,35 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
                     subsystems
                     |> List.map (fun subsystem ->
                         let subsystemId = XRoadMemberIdentifier(xRoadMemberId.XRoadInstance, xRoadMemberId.MemberClass, xRoadMemberId.MemberCode, subsystem)
-                        createXRoadSubsystemType securityServerUri clientId subsystemId :> MemberInfo
+                        createXRoadSubsystemType server clientId subsystemId :> MemberInfo
                     )
                 )
                 yield subsystemsTy :> MemberInfo
         ])
         xRoadMemberTy
 
-    let createXRoadMemberClassType securityServerUri clientId xRoadInstance (xRoadMemberClass: Http.XRoadMemberClass) =
+    let createXRoadMemberClassType server clientId xRoadInstance (xRoadMemberClass: Http.XRoadMemberClass) =
         let xRoadMemberClassTy = ProvidedTypeDefinition(xRoadMemberClass.Name, Some typeof<obj>, hideObjectMethods=true)
         xRoadMemberClassTy.AddXmlDoc(xRoadMemberClass.Name)
         xRoadMemberClassTy.AddMember(ProvidedField.Literal("Name", typeof<string>, xRoadMemberClass.Name))
         xRoadMemberClassTy.AddMembersDelayed (fun _ ->
-            xRoadMemberClass.Members |> List.map (fun xRoadMember -> createXRoadMemberType securityServerUri clientId xRoadInstance xRoadMemberClass.Name xRoadMember :> MemberInfo)
+            xRoadMemberClass.Members |> List.map (fun xRoadMember -> createXRoadMemberType server clientId xRoadInstance xRoadMemberClass.Name xRoadMember :> MemberInfo)
         )
         xRoadMemberClassTy
 
-    let createProducersType securityServerUri clientId xRoadInstance forceRefresh =
+    let createProducersType server clientId xRoadInstance forceRefresh =
         let producersTy = ProvidedTypeDefinition("Producers", Some typeof<obj>, hideObjectMethods=true)
         producersTy.AddXmlDoc("All available producers in particular v6 X-Road instance.")
         addDiscovery producersTy (fun () ->
-            http.ListClients (Uri(securityServerUri)) xRoadInstance forceRefresh
-            |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType securityServerUri clientId xRoadInstance xRoadMemberClass :> MemberInfo))
+            http.ListClients server xRoadInstance forceRefresh
+            |> List.map (fun xRoadMemberClass -> createXRoadMemberClassType server clientId xRoadInstance xRoadMemberClass :> MemberInfo))
         producersTy
 
-    let createCentralServicesType securityServerUri xRoadInstance forceRefresh =
+    let createCentralServicesType server xRoadInstance forceRefresh =
         let centralServicesTy = ProvidedTypeDefinition("CentralServices", Some typeof<obj>, hideObjectMethods=true)
         centralServicesTy.AddXmlDoc("All available central services in particular v6 X-Road instance.")
         addDiscovery centralServicesTy (fun () ->
-            match http.ListCentralServices securityServerUri xRoadInstance forceRefresh with
+            match http.ListCentralServices server xRoadInstance forceRefresh with
             | [] -> [createNoteField "No central services are listed in this X-Road instance."]
             | services ->
                 services |> List.map (fun serviceCode ->
@@ -190,7 +197,7 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
                     upcast centralServiceType))
         centralServicesTy
 
-    let createServerInstanceType typeName (ArrayOf3 (securityServerUriString: string, clientIdentifierString: string, forceRefresh: bool)) =
+    let createServerInstanceType typeName (DiscoveryArguments (securityServerUriString, clientIdentifierString, forceRefresh, fingerprint)) =
         let instanceTy = ProvidedTypeDefinition(asm, ns, typeName, Some typeof<obj>)
 
         let clientId = XRoadMemberIdentifier.Parse(clientIdentifierString)
@@ -225,13 +232,13 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
             instanceTy.AddMember(subsystemCodeField)
         )
 
-        let securityServerUri = Uri(securityServerUriString)
+        let server = Http.SecurityServer(Uri(securityServerUriString), fingerprint)
 
         // Type which holds information about producers defined in selected instance.
-        instanceTy.AddMember(createProducersType securityServerUriString clientId xRoadInstance forceRefresh)
+        instanceTy.AddMember(createProducersType server clientId xRoadInstance forceRefresh)
 
         // Type which holds information about central services defined in selected instance.
-        instanceTy.AddMember(createCentralServicesType securityServerUri xRoadInstance forceRefresh)
+        instanceTy.AddMember(createCentralServicesType server xRoadInstance forceRefresh)
 
         instanceTy
 
@@ -242,8 +249,9 @@ type XRoadInstanceProvider (config: TypeProviderConfig) as this =
         let staticParameters =
             [ ProvidedStaticParameter("SecurityServerUri", typeof<string>), "X-Road security server uri which is used to connect to that X-Road instance."
               ProvidedStaticParameter("ClientIdentifier", typeof<string>), "Client identifier used to access X-Road infrastructure (MEMBER or SUBSYSTEM)."
-              ProvidedStaticParameter("ForceRefresh", typeof<bool>, false), "When `true`, forces type provider to refresh data from security server." ]
-            |> List.map (fun (parameter,doc) -> parameter.AddXmlDoc(doc); parameter)
+              ProvidedStaticParameter("ForceRefresh", typeof<bool>, false), "When `true`, forces type provider to refresh data from security server."
+              trustedCertificateParameter () ]
+            |> toStaticParams
 
         serverTy.DefineStaticParameters(staticParameters, createServerInstanceType)
 
@@ -280,8 +288,8 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         let key = typeName, source, options
         typeCache.GetOrAdd(key, fun _ -> getSchema () |> generateServiceType typeName)
 
-    let generateInstanceUsingMetaService typeName (MetaServiceArguments (securityServerUri, clientId, serviceId, schemaBaseUri, options)) =
-        let source = MetaService(securityServerUri, clientId, serviceId, schemaBaseUri)
+    let generateInstanceUsingMetaService typeName (MetaServiceArguments (server, clientId, serviceId, schemaBaseUri, options)) =
+        let source = MetaService(server.Uri.OriginalString, clientId, serviceId, schemaBaseUri)
         reloadOrGenerateServiceType typeName source options (fun () ->
             let referenceBase =
                 match Uri.TryCreate(schemaBaseUri, UriKind.Absolute) with
@@ -290,15 +298,18 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
                 | _ -> invalidOp "SchemaBaseUri must be an absolute file, HTTP or HTTPS URI without credentials."
             let clientId = XRoadMemberIdentifier.Parse(clientId)
             let serviceId = XRoadServiceIdentifier.Parse(serviceId)
-            let server = Uri(securityServerUri)
             let document = http.GetWsdl server clientId serviceId
-            ProducerDescription.Load(http, document, options, securityServerUri = server, ?schemaBaseUri = referenceBase)
+            ProducerDescription.Load(http, document, options, securityServerUri = server.Uri, ?schemaBaseUri = referenceBase)
         )
 
-    let generateInstanceUsingServiceDescription typeName (WsdlArguments (uri, options)) =
-        reloadOrGenerateServiceType typeName (WsdlLocation uri) options (fun () ->
-            ProducerDescription.Load(http, Http.resolveUri config.ResolutionFolder uri, options)
-        )
+    let generateInstanceUsingServiceDescription typeName args =
+        match Array.map unbox<string> args with
+        | [| location; language; filter; origins; fingerprint |] ->
+            let uri = Http.resolveUri config.ResolutionFolder location
+            let options = options language filter origins (Http.trustedCertificate uri fingerprint)
+            reloadOrGenerateServiceType typeName (WsdlLocation location) options (fun () ->
+                ProducerDescription.Load(http, uri, options))
+        | _ -> failwith "never"
 
     let computeHash =
         let sha1 = SHA1.Create()
@@ -325,6 +336,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("Filter", typeof<string>, ""), "Comma separated list of operations which should be included in definitions. By default, all operations are included."
         ProvidedStaticParameter("SchemaBaseUri", typeof<string>, ""), "Absolute base URI for relative schema locations in the getWsdl attachment. End a directory URI with '/'. This grants no network access."
         allowedSchemaOriginsParameter ()
+        trustedCertificateParameter ()
     ]
 
     let serviceDescriptionStaticParameters = [
@@ -332,6 +344,7 @@ type XRoadServiceProvider (config: TypeProviderConfig) as this =
         ProvidedStaticParameter("LanguageCode", typeof<string>, "et"), "Specify language code that is extracted as documentation tooltips. Default value is estonian (et)."
         ProvidedStaticParameter("Filter", typeof<string>, ""), "Comma separated list of operations which should be included in definitions. By default, all operations are included."
         allowedSchemaOriginsParameter ()
+        trustedCertificateParameter ()
     ]
 
     let fromStringStaticParameters = [

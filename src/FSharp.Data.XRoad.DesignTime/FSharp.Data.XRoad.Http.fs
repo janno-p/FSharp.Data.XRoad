@@ -4,6 +4,9 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net.Http
+open System.Net.Security
+open System.Security.Cryptography
+open System.Security.Cryptography.X509Certificates
 open System.Text
 open System.Threading
 open System.Xml
@@ -64,9 +67,56 @@ let private originKey (uri: Uri) =
         invalidOp "Invalid HTTP host. Specify the exact DNS name or IP address without aliases or hidden characters."
     Origin(uri.Scheme, uri.IdnHost, uri.Port)
 
-type private DownloadPolicy = { Server: Origin option; Additional: Set<Origin> }
+type TrustedCertificate = private TrustedCertificate of Origin * string
 
-let private serverOnly uri = { Server = Some (originKey uri); Additional = Set.empty }
+let trustedCertificate (uri: Uri) (value: string) =
+    if String.IsNullOrEmpty(value) then None
+    else
+        let digits =
+            match value.Split(':') with
+            | pairs when pairs.Length = 32 && pairs |> Array.forall (fun pair -> pair.Length = 2) -> String.concat "" pairs
+            | _ -> value
+        if digits.Length <> 64 || not (Seq.forall Uri.IsHexDigit digits) then
+            invalidOp "Invalid TrustedServerCertificateSha256. Use 64 hexadecimal digits, optionally in pairs separated by colons."
+        if uri.Scheme <> "https" then
+            invalidOp "TrustedServerCertificateSha256 requires an HTTPS address."
+        Some (TrustedCertificate(originKey uri, digits.ToUpperInvariant()))
+
+let private matchesSelfSigned (certificate: X509Certificate2) (chain: X509Chain) fingerprint =
+    let now = DateTime.UtcNow
+    let matchesFingerprint () =
+        use sha256 = SHA256.Create()
+        BitConverter.ToString(sha256.ComputeHash(certificate.RawData)).Replace("-", "") = fingerprint
+    // Let the platform validate the signature, usage and name. Only an untrusted
+    // root on a single, self-issued certificate can qualify for the exception.
+    not (isNull chain) && chain.ChainElements.Count = 1
+    && chain.ChainStatus.Length = 1 && chain.ChainStatus[0].Status = X509ChainStatusFlags.UntrustedRoot
+    && certificate.SubjectName.RawData = certificate.IssuerName.RawData
+    && certificate.NotBefore.ToUniversalTime() <= now && now <= certificate.NotAfter.ToUniversalTime()
+    && matchesFingerprint ()
+
+let private certificateHandler (TrustedCertificate(server, fingerprint)) =
+    let handler = new HttpClientHandler()
+    handler.ServerCertificateCustomValidationCallback <- fun request certificate chain errors ->
+        match errors with
+        | _ when isNull certificate -> false
+        | SslPolicyErrors.None -> true
+        | SslPolicyErrors.RemoteCertificateChainErrors ->
+            originKey request.RequestUri = server && matchesSelfSigned certificate chain fingerprint
+        | _ -> false
+    handler
+
+type SecurityServer(uri: Uri, ?trustedServerCertificateSha256: string) =
+    member val Uri = uri
+    member val Certificate = trustedCertificate uri (defaultArg trustedServerCertificateSha256 "")
+
+type private DownloadPolicy =
+    { Server: Origin option
+      Additional: Set<Origin>
+      Certificate: TrustedCertificate option }
+
+let private serverOnly (server: SecurityServer) =
+    { Server = Some (originKey server.Uri); Additional = Set.empty; Certificate = server.Certificate }
 
 let parseSchemaOrigins (value: string) =
     let parse index (entry: string) =
@@ -104,15 +154,24 @@ let checkDowngrade context (source: Uri) (target: Uri) =
     if source.Scheme = "https" && target.Scheme = "http" then
         invalidOp $"{context}: refused an HTTPS downgrade to {origin target}."
 
-let private redirectTarget (uri: Uri) (location: Uri) =
-    if isNull location then invalidOp "The redirect has no valid Location."
-    match Uri.TryCreate(uri, location) with
-    | false, _ -> invalidOp "The redirect has no valid Location."
-    | true, target ->
-        checkDowngrade "redirect" uri target
-        if target.UserInfo <> "" then
-            invalidOp $"Refused a redirect to {origin target} because the address contains credentials."
-        target
+type private Redirects() =
+    let visited = HashSet<Uri>()
+
+    member _.IsInitial = visited.Count = 0
+
+    member _.Visit(uri) =
+        if not (visited.Add(uri)) then invalidOp "Detected a redirect cycle."
+
+    member _.Target(uri: Uri, location: Uri) =
+        if visited.Count > 5 then invalidOp "Too many redirects."
+        if isNull location then invalidOp "The redirect has no valid Location."
+        match Uri.TryCreate(uri, location) with
+        | false, _ -> invalidOp "The redirect has no valid Location."
+        | true, target ->
+            checkDowngrade "redirect" uri target
+            if target.UserInfo <> "" then
+                invalidOp $"Refused a redirect to {origin target} because the address contains credentials."
+            target
 
 let private xmlSettings () =
     // Keep internal declarations compatible with XDocument.Load, but never resolve external entities.
@@ -122,8 +181,8 @@ let private loadXml (stream: Stream) =
     use reader = XmlReader.Create(stream, xmlSettings ())
     XDocument.Load(reader, LoadOptions.SetLineInfo)
 
-let private loadXmlPart part =
-    use content = new StringReader(MimeXml.readText part)
+let private loadXmlText text =
+    use content = new StringReader(text)
     use reader = XmlReader.Create(content, xmlSettings ())
     XDocument.Load(reader, LoadOptions.SetLineInfo)
 
@@ -132,63 +191,122 @@ let private loadEnvelope contentType body =
         try MultipartMessage.read contentType body |> fst
         with
         | Failure _ | :? FormatException -> invalidOp "Invalid multipart response."
-    loadXmlPart envelope
+    MimeXml.readText envelope |> loadXmlText
 
 type private Request =
     | Get
     | ListMethods of byte[]
-    | GetWsdl of body: byte[] * parse: (string -> byte[] -> XDocument)
+    | GetWsdl of XRoadMemberIdentifier * XRoadServiceIdentifier
 
-let private readResponse (response: HttpResponseMessage) (token: CancellationToken) acceptsWsdlAttachment parse =
+type private ListMethodsRequest(uri: Uri, body: byte[]) as this =
+    inherit HttpRequestMessage(HttpMethod.Post, uri)
+    do
+        this.Headers.Add("SOAPAction", "")
+        this.Content <- new ByteArrayContent(body)
+        this.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("text/xml; charset=UTF-8")
+
+let private xmlSizeLimit = 32L * 1024L * 1024L
+
+let private checkSize size =
+    if size > xmlSizeLimit then invalidOp "The response exceeds the 32 MiB size limit."
+
+let private readResponse (response: HttpResponseMessage) (token: CancellationToken) parse = task {
     let contentType = Protocol.HttpClientTransport.contentType response.Content
-    let isAttachment = acceptsWsdlAttachment && MultipartMessage.isMultipartRelated contentType
-    let checkSize size =
-        if not isAttachment && size > 32L * 1024L * 1024L then invalidOp "The response exceeds the 32 MiB size limit."
     checkSize (response.Content.Headers.ContentLength.GetValueOrDefault())
     // On .NET Framework a pending stream read may ignore cancellation until the response is closed.
     use registration = token.Register(fun () -> response.Dispose())
-    use stream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+    use! stream = response.Content.ReadAsStreamAsync().ConfigureAwait(false)
     use buffer = new MemoryStream()
-    // Chunked responses may omit Content-Length.
+    // A chunked response can omit Content-Length or send a conflicting value.
     let chunk = Array.zeroCreate<byte> 81920
-    let rec copy () =
-        let count = stream.ReadAsync(chunk, 0, chunk.Length, token).GetAwaiter().GetResult()
-        if count > 0 then
+    let mutable reading = true
+    while reading do
+        let! count = stream.ReadAsync(chunk, 0, chunk.Length, token).ConfigureAwait(false)
+        if count = 0 then reading <- false
+        else
             checkSize (buffer.Length + int64 count)
             buffer.Write(chunk, 0, count)
-            copy ()
-    copy ()
     token.ThrowIfCancellationRequested()
     buffer.Position <- 0L
-    parse contentType buffer
+    return parse contentType buffer
+}
+
+// GetWsdlAsync buffers successful responses. Count the actual XML bytes first:
+// HttpContent.LoadIntoBufferAsync reports overflow as a generic transport failure.
+let private bufferWsdlXml (response: HttpResponseMessage) token = task {
+    let content = response.Content
+    let contentType = Protocol.HttpClientTransport.contentType content
+    if not (MultipartMessage.isMultipartRelated contentType) then
+        let copy _ (buffer: MemoryStream) =
+            new ByteArrayContent(buffer.GetBuffer(), 0, int buffer.Length)
+        let! buffered = (readResponse response token copy).ConfigureAwait(false)
+        buffered.Headers.TryAddWithoutValidation("Content-Type", contentType) |> ignore
+        response.Content <- buffered
+        content.Dispose()
+}
 
 type private Response = Redirect of Uri | Document of XDocument
 
-let private send (client: HttpClient) (token: CancellationToken) requestKind (uri: Uri) =
-    use request = new HttpRequestMessage(RequestUri = uri)
-    let post bytes parse =
-        request.Method <- HttpMethod.Post
-        request.Headers.Add("Accept", "application/xml, text/xml, multipart/related, */*;q=0.1")
-        request.Headers.Add("SOAPAction", "")
-        request.Content <- new ByteArrayContent(bytes)
-        request.Content.Headers.ContentType <- Headers.MediaTypeHeaderValue.Parse("text/xml; charset=UTF-8")
-        fun contentType (buffer: MemoryStream) -> parse contentType (buffer.ToArray())
-    let parse, acceptsWsdlAttachment =
-        match requestKind with
-        | Get ->
-            request.Method <- HttpMethod.Get
-            request.Headers.Add("Accept", "application/xml, text/xml, application/wsdl+xml, */*;q=0.1")
-            (fun _ buffer -> loadXml buffer), false
-        | ListMethods bytes -> post bytes loadEnvelope, false
-        | GetWsdl (bytes, parse) -> post bytes parse, true
+// Meta services may only replay the original SOAP message on a same-origin 307 or 308.
+// Enforce this below HttpClient so the shared GetWsdlAsync call uses the provider's rules.
+type private ProviderHandler(inner: HttpClientHandler) =
+    inherit DelegatingHandler(inner)
 
-    use response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult()
-    match int response.StatusCode with
-    // Only 307 and 308 preserve the method and SOAP body of a meta service POST.
-    | 301 | 302 | 303 when request.Method = HttpMethod.Get -> Redirect (redirectTarget uri response.Headers.Location)
-    | 307 | 308 -> Redirect (redirectTarget uri response.Headers.Location)
-    | _ when response.IsSuccessStatusCode -> Document (readResponse response token acceptsWsdlAttachment parse)
-    | status -> invalidOp $"HTTP {status}."
+    member private _.Send(request, token) = base.SendAsync(request, token)
+
+    override this.SendAsync(request, token) =
+        if request.Method <> HttpMethod.Post then base.SendAsync(request, token)
+        else task {
+            request.Headers.Add("Accept", "application/xml, text/xml, multipart/related, */*;q=0.1")
+            let server = originKey request.RequestUri
+            let redirects = Redirects()
+            let mutable result = null
+            while isNull result do
+                let uri = request.RequestUri
+                redirects.Visit(uri)
+                let! response = this.Send(request, token).ConfigureAwait(false)
+                try
+                    match int response.StatusCode with
+                    | 307 | 308 ->
+                        let target = redirects.Target(uri, response.Headers.Location)
+                        if originKey target <> server then
+                            invalidOp $"Refused a redirect to {origin target} outside the permitted origins."
+                        request.RequestUri <- target
+                    | _ when response.IsSuccessStatusCode ->
+                        // listMethods streams its response through the bounded reader below.
+                        if not (request :? ListMethodsRequest) then
+                            do! (bufferWsdlXml response token).ConfigureAwait(false)
+                        result <- response
+                    | status -> invalidOp $"HTTP {status}."
+                finally
+                    if isNull result then response.Dispose()
+            return result
+        }
+
+let private send (client: HttpClient) (token: CancellationToken) requestKind (uri: Uri) =
+    let sendDocument (request: HttpRequestMessage) parse =
+        use response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).GetAwaiter().GetResult()
+        match int response.StatusCode with
+        | 301 | 302 | 303 | 307 | 308 -> Redirect response.Headers.Location
+        | _ when response.IsSuccessStatusCode -> Document ((readResponse response token parse).GetAwaiter().GetResult())
+        | status -> invalidOp $"HTTP {status}."
+    match requestKind with
+    | Get ->
+        use request = new HttpRequestMessage(HttpMethod.Get, uri)
+        request.Headers.Add("Accept", "application/xml, text/xml, application/wsdl+xml, */*;q=0.1")
+        sendDocument request (fun _ buffer -> loadXml buffer)
+    | ListMethods bytes ->
+        use request = new ListMethodsRequest(uri, bytes)
+        sendDocument request (fun contentType buffer -> loadEnvelope contentType (buffer.ToArray()))
+    | GetWsdl (clientId, serviceId) ->
+        let readSoap read =
+            try read ()
+            with
+            | :? XmlException -> reraise ()
+            // SOAP faults and parsing errors can contain private response data.
+            | _ -> invalidOp "Invalid getWsdl SOAP response."
+        let pending = MetaServices.Runtime.getWsdlAsync client uri clientId serviceId token readSoap
+        Document (loadXmlText (pending.GetAwaiter().GetResult()))
 
 let private buildListMethodsRequest (client: XRoadMemberIdentifier) (service: XRoadServiceIdentifier) =
     use stream = new MemoryStream()
@@ -310,13 +428,13 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
         handler.AllowAutoRedirect <- false
         handler.UseCookies <- false
         // The linked deadline below covers every hop and the body, even after headers arrive.
-        new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+        new HttpClient(new ProviderHandler(handler), Timeout = Timeout.InfiniteTimeSpan)
     let client = makeClient (handler |> Option.defaultWith (fun () -> new HttpClientHandler()))
     // Additional origins never inherit the server handler's credentials or certificate exceptions.
     let additionalClient = makeClient (new HttpClientHandler())
     let maxCachedLists = 8
-    let producers = Dictionary<string, XRoadMemberClass list>()
-    let centralServices = Dictionary<string, string list>()
+    let producers = Dictionary<string * TrustedCertificate option, XRoadMemberClass list>()
+    let centralServices = Dictionary<string * TrustedCertificate option, string list>()
 
     let uncached _ load = load ()
 
@@ -328,22 +446,26 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
         if uri.UserInfo <> "" then invalidOp $"{context ()}: credentials in the address are not supported."
         use deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, CancellationToken.None)
         deadline.CancelAfter(timeout)
-        let visited = HashSet<Uri>()
-        let rec follow remaining target =
+        // A connection opened under an exception must never return to the default pool.
+        use trustedClient =
+            match policy.Certificate with
+            | Some certificate -> makeClient (certificateHandler certificate)
+            | None -> null
+        let redirects = Redirects()
+        let rec follow target =
             let key = originKey target
             let transport =
-                if policy.Server = Some key then client
+                if policy.Server = Some key then (if isNull trustedClient then client else trustedClient)
                 elif policy.Additional.Contains(key) then additionalClient
-                elif visited.Count = 0 then invalidOp "To permit this origin, add it to AllowedSchemaOrigins."
+                elif redirects.IsInitial then invalidOp "To permit this origin, add it to AllowedSchemaOrigins."
                 else invalidOp $"Refused a redirect to {origin target} outside the permitted origins."
             getOrLoad target (fun () ->
-                if not (visited.Add(target)) then invalidOp "Detected a redirect cycle."
+                redirects.Visit(target)
                 current <- target
                 match send transport deadline.Token request target with
-                | Redirect _ when remaining = 0 -> invalidOp "Too many redirects."
-                | Redirect next -> follow (remaining - 1) next
+                | Redirect location -> follow (redirects.Target(target, location))
                 | Document document -> target, document)
-        try follow 5 uri
+        try follow uri
         with
         | _ when lifetime.IsCancellationRequested -> raise (OperationCanceledException($"{context ()}: download cancelled."))
         | _ when deadline.IsCancellationRequested -> raise (TimeoutException($"{context ()}: download timed out."))
@@ -361,10 +483,10 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                 invalidOp $"{operation} at {origin uri}: the security server returned a SOAP fault."
         parse doc
 
-    let getList (cache: Dictionary<string, 'a>) operation (uri: Uri) (instance: string) refresh parse =
-        let policy = serverOnly uri
-        let address = Uri(uri, $"{operation}?xRoadInstance={Uri.EscapeDataString(instance)}")
-        let key = address.AbsoluteUri
+    let getList (cache: Dictionary<_, 'a>) operation (server: SecurityServer) (instance: string) refresh parse =
+        let policy = serverOnly server
+        let address = Uri(server.Uri, $"{operation}?xRoadInstance={Uri.EscapeDataString(instance)}")
+        let key = address.AbsoluteUri, server.Certificate
         match lock cache (fun () -> cache.TryGetValue(key)) with
         | true, result when not refresh -> result
         | _ ->
@@ -399,36 +521,28 @@ type Client(?timeout: TimeSpan, ?handler: HttpClientHandler) =
                     invalidOp $"{name}: invalid XML in `{diagnosticFileName uri}` at line {e.LineNumber}, column {e.LinePosition}.")
         else download name uri Get getOrLoad policy
 
-    member _.ListClients uri instance refresh =
-        getList producers "listClients" uri instance refresh parseProducers
+    member _.ListClients server instance refresh =
+        getList producers "listClients" server instance refresh parseProducers
 
-    member _.ListCentralServices uri instance refresh =
-        getList centralServices "listCentralServices" uri instance refresh parseCentralServices
+    member _.ListCentralServices server instance refresh =
+        getList centralServices "listCentralServices" server instance refresh parseCentralServices
 
-    member _.ListMethods uri clientId producerId =
+    member _.ListMethods server clientId producerId =
         let service = XRoadServiceIdentifier(producerId, "listMethods")
-        discover (serverOnly uri) service.ServiceCode uri (ListMethods(buildListMethodsRequest clientId service)) parseMethods
+        discover (serverOnly server) service.ServiceCode server.Uri (ListMethods(buildListMethodsRequest clientId service)) parseMethods
 
-    member _.GetWsdl uri clientId serviceId =
-        let request, readParts = MetaServices.Runtime.prepareWsdlCall clientId serviceId
-        let loadWsdl contentType body =
-            let parts =
-                try readParts contentType body
-                with
-                | :? XmlException -> reraise ()
-                // SOAP faults and parsing errors can contain private response data.
-                | _ -> invalidOp "Invalid getWsdl SOAP response."
-            MetaServices.Runtime.wsdlAttachment parts |> loadXmlPart
-        download "getWsdl" uri (GetWsdl(request.Body, loadWsdl)) uncached (serverOnly uri) |> snd
+    member _.GetWsdl (server: SecurityServer) clientId serviceId =
+        download "getWsdl" server.Uri (GetWsdl(clientId, serviceId)) uncached (serverOnly server) |> snd
 
-    member _.LoadDocument name uri = loadDocument uncached (serverOnly uri) name uri
+    member _.LoadDocument name uri = loadDocument uncached (serverOnly (SecurityServer uri)) name uri
 
     /// Share a document under every redirect URI for the duration of one generation.
-    member _.CreateDocumentLoader(?source: Uri, ?allowedSchemaOrigins: Set<Origin>) =
+    member _.CreateDocumentLoader(?source: Uri, ?allowedSchemaOrigins: Set<Origin>, ?certificate: TrustedCertificate) =
         // Only the original WSDL or security server contributes an implicit origin.
         let policy =
             { Server = source |> Option.filter (fun uri -> not uri.IsFile) |> Option.map originKey
-              Additional = defaultArg allowedSchemaOrigins Set.empty }
+              Additional = defaultArg allowedSchemaOrigins Set.empty
+              Certificate = certificate }
         let documents = Dictionary<Uri, Uri * XDocument>()
         let getOrLoad uri load =
             match documents.TryGetValue(uri) with
