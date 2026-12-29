@@ -57,7 +57,7 @@ let waitForDisconnect (stream: Stream) =
         | _ -> reraise()
 
 // Serve loopback requests on an ephemeral port, without an HTTP.sys reservation.
-type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2, ?nextCertificate: X509Certificate2) =
+type Server private (handle: Request -> Stream -> unit, authenticate: (SslStream -> bool -> unit) option) =
     let listener = new TcpListener(IPAddress.Loopback, 0)
     // Concurrent fixtures can collide between binding an ephemeral port and listening.
     let rec start retries =
@@ -68,7 +68,7 @@ type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2, ?
             else reraise()
     do start 2
     let port = (listener.LocalEndpoint :?> IPEndPoint).Port
-    let scheme = if certificate.IsSome then "https" else "http"
+    let scheme = if authenticate.IsSome then "https" else "http"
     let requests = ConcurrentQueue<Request>()
     let mutable stopping = false
 
@@ -83,15 +83,13 @@ type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2, ?
                 use client = listener.AcceptTcpClient()
                 client.ReceiveTimeout <- 5000
                 use stream = client.GetStream()
-                match certificate with
+                match authenticate with
                 | None -> serve stream
-                | Some cert ->
-                    // Closing a connection lets a later download see a replacement certificate.
-                    let cert = if requests.IsEmpty then cert else defaultArg nextCertificate cert
+                | Some handshake ->
                     use tls = new SslStream(stream)
                     // A client rejecting the certificate can disconnect before sending HTTP.
                     try
-                        tls.AuthenticateAsServer(cert, false, SslProtocols.Tls12, false)
+                        handshake tls requests.IsEmpty
                         serve tls
                     with
                     | :? AuthenticationException | :? IOException -> ()
@@ -99,6 +97,22 @@ type Server(handle: Request -> Stream -> unit, ?certificate: X509Certificate2, ?
         | :? SocketException | :? ObjectDisposedException | :? InvalidOperationException when stopping -> ()
 
     let worker = Task.Factory.StartNew(Action run, TaskCreationOptions.LongRunning)
+
+    new (handle, ?certificate: X509Certificate2, ?nextCertificate: X509Certificate2) =
+        let handshake cert (tls: SslStream) first =
+            let selected = if first then cert else defaultArg nextCertificate cert
+            tls.AuthenticateAsServer(selected, false, SslProtocols.Tls12, false)
+        new Server(handle, Option.map handshake certificate)
+
+#if !NETFRAMEWORK
+    // The selection callback runs after ClientHello and can decline to supply a certificate.
+    static member WithCertificateSelection(handle, select: bool -> X509Certificate2 option) =
+        let handshake (tls: SslStream) first =
+            let options = SslServerAuthenticationOptions(EnabledSslProtocols = SslProtocols.Tls12)
+            options.ServerCertificateSelectionCallback <- fun _ _ -> Option.toObj (select first) :> X509Certificate
+            tls.AuthenticateAsServer(options)
+        new Server(handle, Some handshake)
+#endif
 
     member _.Uri = Uri($"{scheme}://127.0.0.1:{port}/xroad")
     member _.Requests = requests.ToArray()

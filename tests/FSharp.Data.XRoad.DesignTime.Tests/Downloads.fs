@@ -955,18 +955,72 @@ let ``A trusted security server supplies a getWsdl attachment and schema without
     Assert.Equal<byte>(server.Requests[0].Body, server.Requests[1].Body)
     checkWsdlTarget "registry" "lookup" "v1" (XElement.Parse(Encoding.UTF8.GetString(server.Requests[0].Body)))
 
-let private rejectCertificate (cert: X509Certificate2) =
-    use server = new Server((fun _ stream -> xml stream (wsdlWithSchema personSchema)), cert)
+let private checkTlsRejection (server: Server) digest =
+    let address = Uri(server.Uri, "/private-session/xroad?token=private-token")
     use discovery = new XRoadInstanceProvider(config())
-    checkDiscoveryRejection discovery (fingerprint cert) server.Uri
+    checkDiscoveryRejection discovery digest address
     use provider = new XRoadServiceProvider(config())
     let error = Assert.Throws<HttpRequestException>(fun () ->
-        generateFromLocationWithCertificate provider (fingerprint cert) "" server.Uri.AbsoluteUri |> ignore)
+        generateFromLocationWithCertificate provider digest "" address.AbsoluteUri |> ignore)
     checkDiagnostic "WSDL" "TLS certificate" (error.ToString())
     let metaError = Assert.Throws<HttpRequestException>(fun () ->
-        generateForServiceWithCertificate provider (fingerprint cert) lookup "" "" server.Uri |> ignore)
+        generateForServiceWithCertificate provider digest lookup "" "" address |> ignore)
     checkDiagnostic "getWsdl" "TLS certificate" (metaError.ToString())
     Assert.Empty(server.Requests)
+
+let private rejectCertificate (cert: X509Certificate2) =
+    use server = new Server((fun _ stream -> xml stream (wsdlWithSchema personSchema)), cert)
+    checkTlsRejection server (fingerprint cert)
+
+let private checkSubsequentTlsRejection digest (start: (Request -> Stream -> unit) -> Server) =
+    use provider = new XRoadServiceProvider(config())
+    use discovery = new XRoadInstanceProvider(config())
+    let wsdl = description.Replace("types.xsd", "types.xsd?token=private-token")
+    let rejectSchema fromAttachment =
+        use source = start (fun request stream ->
+            if request.Method = "POST" then
+                let contentType, body = wsdlResponse wsdl
+                respond stream contentType body
+            else xml stream wsdl)
+        let error = Assert.Throws<HttpRequestException>(fun () ->
+            if fromAttachment then
+                generateForServiceWithCertificate provider digest lookup "" source.Uri.AbsoluteUri source.Uri |> ignore
+            else generateFromLocationWithCertificate provider digest "" source.Uri.AbsoluteUri |> ignore)
+        checkDiagnostic "XML schema" "TLS certificate" (error.ToString())
+        Assert.Single(source.Requests) |> ignore
+    rejectSchema true
+    rejectSchema false
+    use list = start (fun _ stream -> xml stream clients)
+    let address = Uri(list.Uri, "/private-session/xroad?token=private-token")
+    instanceWithCertificate discovery digest address |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
+    |> nested "Services" |> literal "<Note>" |> checkDiagnostic "listMethods" "TLS certificate"
+    Assert.Single(list.Requests) |> ignore
+
+#if !NETFRAMEWORK
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Discovery and generation reject an HTTPS server without a certificate`` (configureTrust: bool) =
+    let mutable missing = 0
+    let select _ =
+        Interlocked.Increment(&missing) |> ignore
+        None
+    use server = Server.WithCertificateSelection((fun _ _ -> failwith "Unexpected HTTP request"), select)
+    checkTlsRejection server (if configureTrust then String.replicate 64 "a" else "")
+    Assert.Equal(4, missing)
+
+[<Fact>]
+let ``A trusted first request cannot excuse a missing certificate on later downloads`` () =
+    use trusted = certificate ()
+    let mutable missing = 0
+    let select first =
+        if first then Some trusted
+        else
+            Interlocked.Increment(&missing) |> ignore
+            None
+    checkSubsequentTlsRejection (fingerprint trusted) (fun handle -> Server.WithCertificateSelection(handle, select))
+    Assert.Equal(3, missing)
+#endif
 
 [<Fact>]
 let ``A reissued certificate with the same key cannot use the exception for subsequent downloads`` () =
@@ -980,27 +1034,7 @@ let ``A reissued certificate with the same key cannot use the exception for subs
         withServerKey cert
     use trusted = issue 1.
     use cert = issue 2.
-    let digest = fingerprint trusted
-    use provider = new XRoadServiceProvider(config())
-    use discovery = new XRoadInstanceProvider(config())
-    let rejectSchema fromAttachment =
-        use source = new Server((fun request stream ->
-            if request.Method = "POST" then
-                let contentType, body = wsdlResponse description
-                respond stream contentType body
-            else xml stream description), trusted, cert)
-        let error = Assert.Throws<HttpRequestException>(fun () ->
-            if fromAttachment then
-                generateForServiceWithCertificate provider digest lookup "" source.Uri.AbsoluteUri source.Uri |> ignore
-            else generateFromLocationWithCertificate provider digest "" source.Uri.AbsoluteUri |> ignore)
-        checkDiagnostic "XML schema" "TLS certificate" (error.ToString())
-        Assert.Single(source.Requests) |> ignore
-    rejectSchema true
-    rejectSchema false
-    use list = new Server((fun _ stream -> xml stream clients), trusted, cert)
-    instanceWithCertificate discovery digest list.Uri |> nested "Producers" |> nested "GOV" |> nested "Agency (456)"
-    |> nested "Services" |> literal "<Note>" |> checkDiagnostic "listMethods" "TLS certificate"
-    Assert.Single(list.Requests) |> ignore
+    checkSubsequentTlsRejection (fingerprint trusted) (fun handle -> new Server(handle, trusted, cert))
 
 [<Theory>]
 [<InlineData("CN=other")>]

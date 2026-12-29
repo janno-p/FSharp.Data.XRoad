@@ -20,8 +20,15 @@
 - `ProvidedTypes.fsi` and `ProvidedTypes.fs` under `paket-files/` are checked-in SDK sources. Both design-time projects compile them.
 - The runtime build stages design-time DLLs under `bin/Release/typeproviders/fsharp41/` for `src/FSharp.Data.XRoad/paket.template`.
 - Trace WSDL generation from `XRoadServiceProvider` through `Schema.ProducerDescription.Load` to `Builder.buildServiceTypeMembers`. `Builder` emits the X-Road attributes that `Emit.getMethodMap` reads to build serializers for `Protocol.XRoadUtil.MakeServiceCall`.
+- Runtime `GetWsdlAsync` uses `HttpClientTransport`. Generated service calls still use `WebRequestTransport` through `Protocol.XRoadUtil.MakeServiceCall`. Remove this note when [#28](https://github.com/janno-p/FSharp.Data.XRoad/issues/28) retires the old transport.
 
 ## Agent skills
+
+### Skill customizations
+
+Use the repo's `.agents/skills/<name>/` when present. Keep global skills as published.
+
+Apply skill recommendations from `/retro` only after the user approves them. If the repo has no copy yet, copy the entire global skill directory there, including scripts and references, without symlinks. Edit only the repo copy.
 
 ### Issue tracker
 
